@@ -30,10 +30,11 @@ public:
 
     [[nodiscard]] std::string GetLibraryName() const;
     [[nodiscard]] std::string GetModuleName() const;
+    [[nodiscard]] std::string GetFileLocation() const;
     [[nodiscard]] std::vector<std::string> GetNeededLibraries() const;
     [[nodiscard]] std::vector<std::string> GetFunctions() const;
     [[nodiscard]] std::vector<std::string> GetObjects() const;
-    [[nodiscard]] const ELFIO::elfio& GetElfFile() const;
+    [[nodiscard]] ELFIO::elfio& GetElfFile();
     [[nodiscard]] bool ValidateELF() const;
 
 protected:

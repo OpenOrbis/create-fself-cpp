@@ -12,7 +12,7 @@ class ModuleLibraryMapping {
 protected:
     std::string m_Name;
     std::string m_Module;
-    std::vector<ElfInfo> m_Libraries;
+    std::vector<std::shared_ptr<ElfInfo>> m_Libraries;
 
 public:
     ModuleLibraryMapping(const std::string p_Name, const std::string p_Module) :
@@ -22,6 +22,6 @@ public:
 
     [[nodiscard]] const std::string& GetName() const { return m_Name; }
     [[nodiscard]] const std::string& GetModule() const { return m_Module; }
-    std::vector<ElfInfo>& GetLibraries() { return m_Libraries; }
+    std::vector<std::shared_ptr<ElfInfo>>& GetLibraries() { return m_Libraries; }
 };
 #endif //CREATE_FSELF_CPP_MODULELIBRARYMAPPING_H

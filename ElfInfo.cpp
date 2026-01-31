@@ -12,6 +12,10 @@ std::string ElfInfo::GetModuleName() const {
     return GetStubByName(c_FInfoPrefix);
 }
 
+std::string ElfInfo::GetFileLocation() const {
+    return m_FilePath;
+}
+
 std::vector<std::string> ElfInfo::GetNeededLibraries() const {
     std::vector<std::string> s_NeededLibraries;
 
@@ -52,6 +56,8 @@ std::vector<std::string> ElfInfo::GetNeededLibraries() const {
             s_NeededLibraries.push_back(s_String);
         }
     }
+
+    return s_NeededLibraries;
 }
 
 std::vector<std::string> ElfInfo::GetFunctions() const {
@@ -99,7 +105,7 @@ std::vector<std::string> ElfInfo::GetSymbolNamesByType(unsigned char p_Type) con
     return s_Functions;
 }
 
-const ELFIO::elfio & ElfInfo::GetElfFile() const {
+ELFIO::elfio & ElfInfo::GetElfFile() {
     return m_ElfFile;
 }
 
