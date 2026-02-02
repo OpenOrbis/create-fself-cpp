@@ -20,7 +20,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Repository
-        uses: actions/checkout
+        uses: actions/checkout@v6
 
       - name: Set Environment Variables
         run: |
@@ -28,7 +28,7 @@ jobs:
           echo "llvm_path=${{ runner.tool_cache }}/llvm" >> $GITHUB_ENV
 
       - name: Setup cmake
-        uses: jwlawson/actions-setup-cmake
+        uses: jwlawson/actions-setup-cmake@v2
         with:
           cmake-version: '4.0.x'
 
@@ -37,7 +37,7 @@ jobs:
 
       - name: Cache LLVM and Clang (${{ env.llvm_ver }})
         id: cache-llvm
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ${{ env.llvm_path }}
           key: llvm-${{ env.llvm_ver }}
@@ -62,7 +62,7 @@ jobs:
         run: cmake --build build --clean-first
 
       - name: Upload toolchain
-        uses: actions/upload-artifact
+        uses: actions/upload-artifact@v6
         with:
           name: create_fself_cpp-llvm-${{ env.llvm_ver }}
           path: build/create_fself_cpp
