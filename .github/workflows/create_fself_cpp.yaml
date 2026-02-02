@@ -1,0 +1,69 @@
+name: Build create_fself_cpp
+
+on:
+  push:
+    paths-ignore:
+      - "**/*.md"
+      - '**/*.txt'
+  pull_request:
+    paths-ignore:
+      - "**/*.md"
+      - '**/*.txt'
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: true
+      matrix:
+        llvm: [ '20' ]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v6
+
+      - name: Set Environment Variables
+        run: |
+          echo llvm_ver=${{ matrix.llvm }} >> $GITHUB_ENV
+          echo "llvm_path=${{ runner.tool_cache }}/llvm" >> $GITHUB_ENV
+
+      - name: Setup cmake
+        uses: jwlawson/actions-setup-cmake@v2
+        with:
+          cmake-version: 'latest'
+
+      - name: Check cmake version
+        run: cmake --version
+
+      - name: Cache LLVM and Clang (${{ env.llvm_ver }})
+        id: cache-llvm
+        uses: actions/cache@v5
+        with:
+          path: ${{ env.llvm_path }}
+          key: llvm-${{ env.llvm_ver }}
+
+      - name: Install LLVM and Clang (${{ env.llvm_ver }})
+        uses: KyleMayes/install-llvm-action@master
+        with:
+          version: ${{ env.llvm_ver }}
+          directory: ${{ env.llvm_path }}
+          cached: ${{ steps.cache-llvm.outputs.cache-hit }}
+
+      - name: Create working directory
+        working-directory: .
+        run: mkdir build
+
+      - name: Create CMAKE files
+        working-directory: .
+        run: cmake -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ . -Bbuild
+
+      - name: Build Toolchain
+        working-directory: .
+        run: cmake --build build --clean-first
+
+      - name: Upload toolchain
+        uses: actions/upload-artifact@v6
+        with:
+          name: create_fself_cpp-llvm-${{ env.llvm_ver }}
+          path: build/create_fself_cpp
+          if-no-files-found: error
