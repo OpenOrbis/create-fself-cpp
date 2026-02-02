@@ -30,7 +30,7 @@ jobs:
       - name: Setup cmake
         uses: jwlawson/actions-setup-cmake@v2
         with:
-          cmake-version: '4.0.x'
+          cmake-version: 'latest'
 
       - name: Check cmake version
         run: cmake --version
