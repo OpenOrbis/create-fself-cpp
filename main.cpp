@@ -65,7 +65,7 @@ void WriteToBuffer(std::vector<uint8_t>& p_Data, T* p_Value, const std::size_t p
 // TIP To <b>Run</b> code, press <shortcut actionId="Run"/> or click the <icon src="AllIcons.Actions.Execute"/> icon in the gutter.
 int main(int p_ArgCount, char* p_Args[])
 {
-    auto s_InputFilePath = "/opt/programs/PS4Toolchain/samples/graphics/graphics/x64/Debug/graphics.elf";
+    auto s_InputFilePath = "/media/data/Users/godiwik/Downloads/samples-elf-llvm-18/samples/graphics/graphics/x64/Debug/graphics.elf";
     auto s_OutputFilePath = "output.elf";
     auto s_LibraryPath = "/media/data/Other/Development/PS4/stool/stubtool/bin/Debug/net8.0/orbis455";
     auto s_OverridesPath = "";
@@ -544,8 +544,27 @@ int main(int p_ArgCount, char* p_Args[])
         s_Dynamic.add_entry(s_SceFileName.d_tag, s_SceFileName.d_un.d_val);
         for (auto& s_SceImportEntry : s_SceImportEntries) {
             s_Dynamic.add_entry(s_SceImportEntry.d_tag, s_SceImportEntry.d_un.d_val);
+
         }
     }
+
+    // Add the dynlib segment and section
+    ELFIO::section* s_DynlibSection = s_InputElf.sections.add(".dynlibdata");
+    s_DynlibSection->set_type(ELFIO::SHT_PROGBITS);
+    s_DynlibSection->set_flags(ELFIO::SHF_ALLOC);
+    s_DynlibSection->set_addr_align(0x10);
+
+    s_DynlibSection->set_data(reinterpret_cast<const char *>(s_FinalData.data()), s_FinalData.size());
+
+    ELFIO::segment* s_DynlibSegment = s_InputElf.segments.add();
+    s_DynlibSegment->set_type(0x61000000); // PT_SCE_DYNLIBDATA
+    s_DynlibSegment->set_virtual_address(0);
+    s_DynlibSegment->set_physical_address(0);
+    s_DynlibSegment->set_flags(ELFIO::PF_R);
+    s_DynlibSegment->set_align(0x10);
+    s_DynlibSegment->add_section_index(s_DynlibSection->get_index(), s_DynlibSection->get_addr_align());
+
+    auto s_ = s_InputElf.validate();
 
     const auto s_OutputPath = std::string("output.elf");
     s_InputElf.save(s_OutputPath);
