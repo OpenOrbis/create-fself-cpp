@@ -55,7 +55,7 @@ jobs:
 
       - name: Create CMAKE files
         working-directory: .
-        run: cmake -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_TOOLCHAIN_FILE=../toolchain.cmake . -Bbuild
+        run: cmake -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ . -Bbuild
 
       - name: Build Toolchain
         working-directory: .
