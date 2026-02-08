@@ -63,10 +63,19 @@ int main(int p_ArgCount, char* p_Args[])
     std::string s_OverridesPath;
 
     // Create a new command line parser
-    argh::parser cmdl(p_Args);
+    argh::parser cmdl;
+    cmdl.add_params({
+        "-i", "--input",
+        "-o", "--output",
+        "-l", "--library-path",
+        "-r", "--overrides-path"
+        "-h", "--help"
+    });
+
+    cmdl.parse(p_ArgCount, p_Args);
 
     // Check to see if no arguments were passed
-    if (cmdl.size() == 1) {
+    if (cmdl.params().empty()) {
         PrintHelp();
         return 0;
     }
