@@ -1,60 +1,29 @@
 #include <iostream>
-
-#include "ElfInfo.h"
 #include <filesystem>
 #include <format>
 #include <map>
 #include <random>
-
-// OpenSSL dependency
 #include <openssl/sha.h>
+#include <argh/argh.h>
 
+#include "ElfInfo.h"
 #include "ModuleLibraryMapping.h"
+#include "SceHeaders.h"
 
-typedef struct _SceModuleInfo {
-    union {
-        uint64_t Value;
-        struct {
-            uint32_t NameOffset;
-            uint8_t VersionMinor;
-            uint8_t VersionMajor;
-            uint16_t Id;
-        };
-    };
 
-} SceModuleInfo;
-
-typedef struct _SceLibraryInfo {
-    union {
-        uint64_t Value;
-        struct {
-            uint32_t NameOffset;
-            uint16_t Version;
-            uint16_t Id;
-        };
-    };
-} SceLibraryInfo;
-
-typedef struct _SceLibAttribute {
-    union {
-        uint64_t Value;
-        struct {
-            uint16_t Attribute;
-            uint32_t Alignment;
-            uint16_t Id;
-        };
-    };
-} SceLibAttribute;
-
-typedef struct _SceComment {
-    char Magic[4]; // PATH
-    uint32_t Unknown04;
-    uint32_t PathLength;
-    char Path[0]; // Length: PathLength
-};
+#define KNRM  "\x1B[0m"
+#define KRED  "\x1B[31m"
+#define KGRN  "\x1B[32m"
+#define KYEL  "\x1B[33m"
+#define KBLU  "\x1B[34m"
+#define KMAG  "\x1B[35m"
+#define KCYN  "\x1B[36m"
+#define KWHT  "\x1B[37m"
+#define KGRY  "\x1b[90m"
 
 std::map<std::string, std::string> g_FunctionModuleMap;
 std::map<std::string, std::vector<std::string>> g_ModuleLibraryMap;
+bool g_Verbose = false;
 
 std::vector<std::shared_ptr<ElfInfo>> LoadLibraries(const std::filesystem::path& p_Path);
 std::string GenerateFingerprint();
@@ -69,18 +38,93 @@ void WriteToBuffer(std::vector<uint8_t>& p_Data, T* p_Value, const std::size_t p
     std::memcpy(p_Data.data() + s_DataSize, p_Value, p_ValueSize);
 }
 
+void PrintHelp() {
+    std::cout << "create_fself_cpp by OpenOrbis" << std::endl;
+    std::cout << "Developed By: kiwidog (https://github.com/kiwidoggie)" << std::endl;
+    std::cout << std::endl;
+    std::cout << "USAGE:" << std::endl;
+
+    std::cout << "\t-i, --input <input ELF file compiled with SDK>" << std::endl;
+    std::cout << "\t-o, --output <output converted OELF file>" << std::endl;
+    std::cout << "\t-l, --library-path <path to SDK library file stubs>" << std::endl;
+    std::cout << "\t-r, --overrides-path <overrides json file>" << std::endl;
+    std::cout << std::endl;
+
+    std::cout << "\t-v, --verbose" << std::endl;
+}
+
 // TIP To <b>Run</b> code, press <shortcut actionId="Run"/> or click the <icon src="AllIcons.Actions.Execute"/> icon in the gutter.
 int main(int p_ArgCount, char* p_Args[])
 {
-    auto s_InputFilePath = "/media/data/Users/godiwik/Downloads/samples-elf-llvm-18/samples/graphics/graphics/x64/Debug/graphics.elf";
-    auto s_OutputFilePath = "output.elf";
-    auto s_LibraryPath = "/media/data/Other/Development/PS4/stool/stubtool/bin/Debug/net8.0/orbis455";
-    auto s_OverridesPath = "";
+    // Hold our arguments
+    std::string s_InputFilePath;
+    std::string s_OutputFilePath;
+    std::string s_LibraryPath;
+    std::string s_OverridesPath;
+
+    // Create a new command line parser
+    argh::parser cmdl(p_Args);
+
+    // Check to see if no arguments were passed
+    if (cmdl.size() == 1) {
+        PrintHelp();
+        return 0;
+    }
+
+    // Check for help
+    if (cmdl[{"-h", "--help"}]) {
+        PrintHelp();
+        return 0;
+    }
+
+    // Check for verbosity flag
+    if (cmdl[{"-v", "--verbose"}])
+        g_Verbose = true;
+
+    // Get the input file path
+    if (!(cmdl({"-i", "--input"}) >> s_InputFilePath)) {
+        std::cerr << std::format("{}err: input file path is required with -i or --input{}", KRED, KNRM) << std::endl;
+        return -1;
+    } else {
+        // Validate that the input file exists
+        if (!std::filesystem::exists(s_InputFilePath)) {
+            std::cerr << std::format("{}err: inptu file ({}) does not exist.{}", KRED, s_InputFilePath, KNRM) << std::endl;
+            return -1;
+        }
+    }
+
+    // Get the output file path
+    if (!(cmdl({"-o", "--output"}) >> s_OutputFilePath)) {
+        std::cerr << std::format("{}err: output file path is required with -o or --output{}", KRED, KNRM) << std::endl;
+        return -2;
+    }
+
+    // Get the library path
+    if (!(cmdl({"-l", "--library-path"}) >> s_LibraryPath)) {
+        std::cout << std::format("{}warn: no library path is found, are you sure this is intended behavior?{}", KYEL, KNRM) << std::endl;
+    } else {
+        // Validate that the library path exists
+        if (!std::filesystem::is_directory(s_LibraryPath)) {
+            std::cerr << std::format("{}err: library path ({}) does not exist.{}", KRED, s_LibraryPath, KNRM) << std::endl;
+            return -3;
+        }
+    }
+
+    if (!(cmdl({"-r", "--overrides-path"}) >> s_OverridesPath)) {
+        if (g_Verbose)
+            std::cout << std::format("{}info: no overrides file provided.{}", KGRY, KNRM) << std::endl;
+    } else {
+        // Validate that the overrides file exists
+        if (!std::filesystem::exists(s_OverridesPath)) {
+            std::cerr << std::format("{}err: overrides file ({}) does not exist.{}", KRED, s_OverridesPath, KNRM) << std::endl;
+            return -4;
+        }
+    }
 
     // Load all of our shared libraries
     auto s_SharedObjectFiles= LoadLibraries(std::filesystem::path(s_LibraryPath));
     if (s_SharedObjectFiles.empty()) {
-        std::cerr << "WARN: The path '" << s_LibraryPath << "' contains no libraries." << std::endl;
+        std::cout << std::format("{}warn: The path '{}' contains no libraries.{}", KYEL, s_LibraryPath, KNRM) << std::endl;
     }
     else {
         for (auto& s_SharedLibraryInfo : s_SharedObjectFiles) {
@@ -112,8 +156,11 @@ int main(int p_ArgCount, char* p_Args[])
     }
 
 #if defined(DEBUG)
-    for (auto& s_ElfInfo : s_SharedObjectFiles) {
-        std::cout << s_ElfInfo->GetModuleName() << ":" << s_ElfInfo->GetLibraryName() << std::endl;
+    if (g_Verbose) {
+        std::cout << "Module : Library Pairs" << std::endl;
+        for (auto& s_ElfInfo : s_SharedObjectFiles) {
+            std::cout << std::format("\t{} : {}", s_ElfInfo->GetModuleName(), s_ElfInfo->GetLibraryName()) << std::endl;
+        }
     }
 #endif
 
@@ -131,7 +178,7 @@ int main(int p_ArgCount, char* p_Args[])
         // Get the module name
         const auto s_ModuleName = s_SharedObjectInfo->GetModuleName();
         if (s_ModuleName.empty()) {
-            std::cerr << "[ERROR] shared object file: (" << s_SharedObjectInfo->GetFileLocation() << ") does not have a module name." << std::endl;
+            std::cerr << std::format("{}err: shared object file: ({}) does not have a module name.{}", KRED, s_SharedObjectInfo->GetFileLocation(), KNRM) << std::endl;
             continue;
         }
 
@@ -165,7 +212,8 @@ int main(int p_ArgCount, char* p_Args[])
                 if (s_ImportSymbol != s_SharedObjectSymbol)
                     continue;
 
-                std::cout << std::format("[=] found {} in Module: ({}) Library ({}).", s_ImportSymbol, s_SharedElfInfo->GetModuleName(), s_SharedElfInfo->GetLibraryName()) << std::endl;
+                if (g_Verbose)
+                    std::cout << std::format("{}info: found {} in Module: ({}) Library ({}).{}", KGRY, s_ImportSymbol, s_SharedElfInfo->GetModuleName(), s_SharedElfInfo->GetLibraryName(), KNRM) << std::endl;
 
                 // Attempt to get a mapping (if it exists)
                 auto s_MappingIt = std::ranges::find_if(s_ModuleLibraryMappings, [&](const std::shared_ptr<ModuleLibraryMapping> &p_Mapping) {
@@ -200,7 +248,8 @@ int main(int p_ArgCount, char* p_Args[])
                 if (s_ImportSymbol != s_SharedObjectSymbol)
                     continue;
 
-                std::cout << std::format("[=] found ({}) in Module ({}) Library ({})", s_ImportSymbol, s_SharedElfInfo->GetModuleName(), s_SharedElfInfo->GetLibraryName()) << std::endl;
+                if (g_Verbose)
+                    std::cout << std::format("{}info: found ({}) in Module ({}) Library ({}){}", KGRY, s_ImportSymbol, s_SharedElfInfo->GetModuleName(), s_SharedElfInfo->GetLibraryName(), KNRM) << std::endl;
 
                 // Attempt to get a mapping (if it exists)
                 auto s_MappingIt = std::ranges::find_if(s_ModuleLibraryMappings, [&](const std::shared_ptr<ModuleLibraryMapping> &p_Mapping) {
@@ -251,13 +300,13 @@ int main(int p_ArgCount, char* p_Args[])
     }
 
     if (s_LibKernelCount > 1) {
-        std::cerr << "[ERROR] you cannot link 2 kinds of libkernel into the same project." << std::endl;
-        return 0;
+        std::cerr << std::format("{}err: you cannot link 2 kinds of libkernel into the same project.{}", KRED, KNRM) << std::endl;
+        return -5;
     }
 
     // Check to see if any libkernel was found
     if (s_FoundLibKernel == nullptr) {
-        std::cerr << "[WARN]: no libkernel was found." << std::endl;
+        std::cout << std::format("{}warn: no libkernel was found.{}", KYEL, KNRM) << std::endl;
     }
 
     // This is cooked, but this is discrete ordering of libkernel*, and libc.
@@ -270,7 +319,7 @@ int main(int p_ArgCount, char* p_Args[])
     });
 
     if (s_LibCIt == s_ModuleLibraryMappings.end()) {
-        std::cerr << "[WARN]: no libc was found." << std::endl;
+        std::cout << std::format("{}warn: no libc was found.{}", KYEL, KNRM) << std::endl;
     } else {
         s_FoundLibc = *s_LibCIt;
     }
@@ -394,7 +443,7 @@ int main(int p_ArgCount, char* p_Args[])
 
     // Add the file name
     auto s_FileNameStartOffset = s_FinalData.size();
-    std::string s_FileName = "/mnt/openorbis/your-app-sux.elf";
+    std::string s_FileName = s_InputFilePath;
 
     WriteToBuffer(s_FinalData, s_FileName.data(), s_FileName.size());
     s_FinalData.push_back(0);
@@ -418,16 +467,16 @@ int main(int p_ArgCount, char* p_Args[])
         auto s_ModuleIndexIt = std::ranges::find(s_ModuleOrder, s_ModuleName);
         auto s_ModuleIndex = (s_ModuleIndexIt == s_ModuleOrder.end()) ? std::string::npos : static_cast<std::size_t>(s_ModuleIndexIt - s_ModuleOrder.begin());
         if (s_ModuleIndex == std::string::npos) {
-            std::cerr << std::format("[ERROR]: {} doesn't exist in module order.", s_ModuleName) << std::endl;
-            exit(-1);
+            std::cerr << std::format("{}err: {} doesn't exist in module order.{}", KRED, s_ModuleName, KNRM) << std::endl;
+            return -6;
         }
 
         // Get the library index by name
         auto s_LibraryIndexIt = std::ranges::find(s_ParsedLibraryOrder, s_LibraryName);
         auto s_LibraryIndex = s_LibraryIndexIt == s_ParsedLibraryOrder.end() ? std::string::npos : static_cast<std::size_t>(s_LibraryIndexIt - s_ParsedLibraryOrder.begin());
         if (s_LibraryIndex == std::string::npos) {
-            std::cerr << std::format("[ERROR]: {} initial library does exist in library order.", s_ModuleName) << std::endl;
-            exit(-1);
+            std::cerr << std::format("{}err: {} initial library does exist in library order.{}", KRED, s_ModuleName, KNRM) << std::endl;
+            return -7;
         }
 
         // The indexes into the library list start at index 0, and the indexes into the module list start at index 1
@@ -471,8 +520,10 @@ int main(int p_ArgCount, char* p_Args[])
 
         ELFIO::Elf64_Dyn s_SceNeededModule =
         {
-            .d_tag = 0x6100000F, // DT_SCE_NEEDED_MODULE
-            .d_un.d_val = s_ModuleInfo.Value
+            .d_tag = DT_SCE_NEEDED_MODULE, // DT_SCE_NEEDED_MODULE
+            .d_un ={
+                .d_val = s_ModuleInfo.Value
+            }
         };
 
         if (std::ranges::find_if(s_SceNeededModules, [&](const ELFIO::Elf64_Dyn p_Dyn) {
@@ -485,26 +536,30 @@ int main(int p_ArgCount, char* p_Args[])
         {
             .NameOffset = static_cast<uint32_t>(s_LibraryNameOffset),
             .Version = 1,
-            .Id = static_cast<uint16_t>(s_LibraryIndex + 1) // TODO: Is this +1???
+            .Id = static_cast<uint16_t>(s_LibraryIndex + 1)
         };
 
         // Create a new sce import library
         ELFIO::Elf64_Dyn s_SceImportLib =
             {
-            .d_tag = 0x61000015, // DT_SCE_IMPORT_LIB
-            .d_un.d_val = s_LibraryInfo.Value
+            .d_tag = DT_SCE_IMPORT_LIB, // DT_SCE_IMPORT_LIB
+            .d_un ={
+                .d_val = s_LibraryInfo.Value
+            }
         };
 
         SceLibAttribute s_SceImportLibAttribute =
             {
             .Attribute = 0x9,
             .Alignment = 0x0,
-            .Id = static_cast<uint16_t>(s_LibraryIndex + 1) // +1?
+            .Id = static_cast<uint16_t>(s_LibraryIndex + 1)
         };
 
         ELFIO::Elf64_Dyn s_SceImportLibAttr = {
-            .d_tag = 0x61000019, // DT_SCE_IMPORT_LIB_ATTR
-            .d_un.d_val = s_SceImportLibAttribute.Value
+            .d_tag = DT_SCE_IMPORT_LIB_ATTR, // DT_SCE_IMPORT_LIB_ATTR
+            .d_un = {
+                .d_val = s_SceImportLibAttribute.Value
+            }
         };
 
         s_SceImportEntries.push_back(s_SceImportLib);
@@ -516,14 +571,14 @@ int main(int p_ArgCount, char* p_Args[])
 
     // TODO: Handle DT_SCE_MODULE_INFO
     ELFIO::Elf64_Dyn s_SceModuleInfo = {
-        .d_tag = 0x6100000D, // DT_SCE_MODULE_INFO
+        .d_tag = DT_SCE_MODULE_INFO, // DT_SCE_MODULE_INFO
         .d_un = {
             .d_val = 0 // This points to the module name of this executable in the dynlib table
         }
     };
     // TODO: HANDLE DT_SCE_MODULE_ATTR
     ELFIO::Elf64_Dyn s_SceModuleAttr = {
-        .d_tag = 61000011, // DT_SCE_MODULE_ATTR
+        .d_tag = DT_SCE_MODULE_ATTR, // DT_SCE_MODULE_ATTR
         .d_un = {
             .d_val = 0 // This is zero in PVZ3
         }
@@ -531,12 +586,14 @@ int main(int p_ArgCount, char* p_Args[])
 
     // Handle DT_SCE_FILENAME
     ELFIO::Elf64_Dyn s_SceFileName = {
-        .d_tag = 0x61000009, // DT_SCE_FILENAME
-        .d_un.d_val = s_FileNameStartOffset
+        .d_tag = DT_SCE_FILENAME, // DT_SCE_FILENAME
+        .d_un ={
+            .d_val = s_FileNameStartOffset
+        }
     };
 
     ELFIO::Elf64_Dyn s_SceFingerprint = {
-        .d_tag = 0x61000007, // DT_SCE_FINGERPRINT
+        .d_tag = DT_SCE_FINGERPRINT, // DT_SCE_FINGERPRINT
         .d_un = {
             .d_val = 0
         }
@@ -587,18 +644,24 @@ int main(int p_ArgCount, char* p_Args[])
 
     s_DynlibSection->set_data(reinterpret_cast<const char *>(s_FinalData.data()), s_FinalData.size());
 
+    // Add the new segment (program header)
     ELFIO::segment* s_DynlibSegment = s_InputElf.segments.add();
-    s_DynlibSegment->set_type(0x61000000); // PT_SCE_DYNLIBDATA
+    s_DynlibSegment->set_type(PT_SCE_DYNLIBDATA); // PT_SCE_DYNLIBDATA
     s_DynlibSegment->set_virtual_address(0);
     s_DynlibSegment->set_physical_address(0);
     s_DynlibSegment->set_flags(ELFIO::PF_R);
     s_DynlibSegment->set_align(0x10);
     s_DynlibSegment->add_section_index(s_DynlibSection->get_index(), s_DynlibSection->get_addr_align());
 
-    auto s_ = s_InputElf.validate();
+    // Validate the ELF is somewhat correct
+    if (auto s_ValidationLog = s_InputElf.validate(); !s_ValidationLog.empty() && g_Verbose)
+        std::cout << std::format("{}info: validation returned ({}).{}", KYEL, s_ValidationLog, KNRM) << std::endl;
 
-    const auto s_OutputPath = std::string("output.elf");
-    s_InputElf.save(s_OutputPath);
+    // Save the output elf file
+    if (!s_InputElf.save(s_OutputFilePath)) {
+        std::cerr << "err: could not save output elf." << std::endl;
+        return -8;
+    }
     return 0;
 }
 

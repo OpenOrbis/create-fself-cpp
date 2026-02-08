@@ -85,8 +85,6 @@ class section
      */
     virtual void append_data( const char* raw_data, Elf_Xword size ) = 0;
 
-    virtual void append_data(Elf_Xword index, const char* raw_data, Elf_Xword size) = 0;
-
     /**
      * @brief Append data to the section.
      * @param data String containing the data.
