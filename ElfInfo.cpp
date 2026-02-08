@@ -13,7 +13,7 @@ std::string ElfInfo::GetModuleName() const {
 }
 
 std::string ElfInfo::GetFileLocation() const {
-    return m_FilePath;
+    return m_FilePath.string();
 }
 
 std::vector<std::string> ElfInfo::GetNeededLibraries() const {

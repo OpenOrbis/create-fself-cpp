@@ -22,7 +22,7 @@ public:
     explicit ElfInfo(std::filesystem::path p_FilePath) :
         m_FilePath(std::move(p_FilePath)) {
 
-        if (!m_ElfFile.load(m_FilePath)) {
+        if (!m_ElfFile.load(m_FilePath.string())) {
             std::cerr << "[ElfInfo] Failed to load ELF file: " << m_FilePath << std::endl;
             return;
         }
