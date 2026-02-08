@@ -46,6 +46,13 @@ typedef struct _SceLibAttribute {
     };
 } SceLibAttribute;
 
+typedef struct _SceComment {
+    char Magic[4]; // PATH
+    uint32_t Unknown04;
+    uint32_t PathLength;
+    char Path[0]; // Length: PathLength
+};
+
 std::map<std::string, std::string> g_FunctionModuleMap;
 std::map<std::string, std::vector<std::string>> g_ModuleLibraryMap;
 
@@ -508,12 +515,31 @@ int main(int p_ArgCount, char* p_Args[])
     WriteToBuffer(s_FinalData, s_ImportIdData.data(), s_ImportIdData.size());
 
     // TODO: Handle DT_SCE_MODULE_INFO
+    ELFIO::Elf64_Dyn s_SceModuleInfo = {
+        .d_tag = 0x6100000D, // DT_SCE_MODULE_INFO
+        .d_un = {
+            .d_val = 0 // This points to the module name of this executable in the dynlib table
+        }
+    };
     // TODO: HANDLE DT_SCE_MODULE_ATTR
+    ELFIO::Elf64_Dyn s_SceModuleAttr = {
+        .d_tag = 61000011, // DT_SCE_MODULE_ATTR
+        .d_un = {
+            .d_val = 0 // This is zero in PVZ3
+        }
+    };
 
     // Handle DT_SCE_FILENAME
     ELFIO::Elf64_Dyn s_SceFileName = {
         .d_tag = 0x61000009, // DT_SCE_FILENAME
         .d_un.d_val = s_FileNameStartOffset
+    };
+
+    ELFIO::Elf64_Dyn s_SceFingerprint = {
+        .d_tag = 0x61000007, // DT_SCE_FINGERPRINT
+        .d_un = {
+            .d_val = 0
+        }
     };
 
     // TODO: Foreach DT_NEEDED we need to create a SCE_NEEDED_MODULE
@@ -541,10 +567,15 @@ int main(int p_ArgCount, char* p_Args[])
 
         // Use ELFIO's accessor
         ELFIO::dynamic_section_accessor s_Dynamic(s_InputElf, s_InputSection);
-        s_Dynamic.add_entry(s_SceFileName.d_tag, s_SceFileName.d_un.d_val);
-        for (auto& s_SceImportEntry : s_SceImportEntries) {
-            s_Dynamic.add_entry(s_SceImportEntry.d_tag, s_SceImportEntry.d_un.d_val);
 
+        // Manually add the FileName
+        s_Dynamic.insert_entry(0, s_SceFileName.d_tag, s_SceFileName.d_un.d_val);
+
+        // Manually add fingerprint
+        s_Dynamic.insert_entry(0, s_SceFingerprint.d_tag, s_SceFingerprint.d_un.d_val);
+
+        for (auto& s_SceImportEntry : s_SceImportEntries) {
+            s_Dynamic.insert_entry(0, s_SceImportEntry.d_tag, s_SceImportEntry.d_un.d_val);
         }
     }
 

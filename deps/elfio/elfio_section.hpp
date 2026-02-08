@@ -85,6 +85,8 @@ class section
      */
     virtual void append_data( const char* raw_data, Elf_Xword size ) = 0;
 
+    virtual void append_data(Elf_Xword index, const char* raw_data, Elf_Xword size) = 0;
+
     /**
      * @brief Append data to the section.
      * @param data String containing the data.
@@ -294,7 +296,8 @@ template <class T> class section_impl : public section
      */
     void append_data( const char* raw_data, Elf_Xword size ) override
     {
-        insert_data( get_size(), raw_data, size );
+        auto s_Size = get_size();
+        insert_data(s_Size , raw_data, size );
     }
 
     /**

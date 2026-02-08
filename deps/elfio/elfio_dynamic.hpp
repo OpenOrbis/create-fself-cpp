@@ -131,6 +131,15 @@ template <class S> class dynamic_section_accessor_template
         add_entry( tag, value );
     }
 
+    void insert_entry(Elf_Xword index, Elf_Xword tag, Elf_Xword value) {
+        if ( elf_file.get_class() == ELFCLASS32 ) {
+            generic_insert_entry_dyn<Elf32_Dyn>(index, tag, value);
+        }
+        else {
+            generic_insert_entry_dyn<Elf64_Dyn>(index, tag, value);
+        }
+    }
+
   private:
     //------------------------------------------------------------------------------
     // Returns the index of the string table
@@ -277,7 +286,66 @@ template <class S> class dynamic_section_accessor_template
 
         entry.d_tag = ( *convertor )( decltype( entry.d_tag )( tag ) );
 
-        dynamic_section->append_data( reinterpret_cast<char*>( &entry ),
+        dynamic_section->append_data(reinterpret_cast<char*>( &entry ),
+                                      sizeof( entry ) );
+    }
+
+    template <class T>
+    void generic_insert_entry_dyn( Elf_Xword index, Elf_Xword tag, Elf_Xword value )
+    {
+        const auto& convertor = elf_file.get_convertor();
+
+        T entry;
+
+        switch ( tag ) {
+            case DT_NULL:
+            case DT_SYMBOLIC:
+            case DT_TEXTREL:
+            case DT_BIND_NOW:
+                entry.d_un.d_val =
+                    ( *convertor )( decltype( entry.d_un.d_val )( 0 ) );
+                break;
+            case DT_NEEDED:
+            case DT_PLTRELSZ:
+            case DT_RELASZ:
+            case DT_RELAENT:
+            case DT_STRSZ:
+            case DT_SYMENT:
+            case DT_SONAME:
+            case DT_RPATH:
+            case DT_RELSZ:
+            case DT_RELENT:
+            case DT_PLTREL:
+            case DT_INIT_ARRAYSZ:
+            case DT_FINI_ARRAYSZ:
+            case DT_RUNPATH:
+            case DT_FLAGS:
+            case DT_PREINIT_ARRAYSZ:
+                entry.d_un.d_val =
+                    ( *convertor )( decltype( entry.d_un.d_val )( value ) );
+                break;
+            case DT_PLTGOT:
+            case DT_HASH:
+            case DT_STRTAB:
+            case DT_SYMTAB:
+            case DT_RELA:
+            case DT_INIT:
+            case DT_FINI:
+            case DT_REL:
+            case DT_DEBUG:
+            case DT_JMPREL:
+            case DT_INIT_ARRAY:
+            case DT_FINI_ARRAY:
+            case DT_PREINIT_ARRAY:
+            default:
+                entry.d_un.d_ptr =
+                    ( *convertor )( decltype( entry.d_un.d_val )( value ) );
+                break;
+        }
+
+        entry.d_tag = ( *convertor )( decltype( entry.d_tag )( tag ) );
+
+        dynamic_section->insert_data(index, reinterpret_cast<char*>( &entry ),
                                       sizeof( entry ) );
     }
 
