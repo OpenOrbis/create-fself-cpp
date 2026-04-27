@@ -21,6 +21,13 @@
 #define KWHT  "\x1B[37m"
 #define KGRY  "\x1b[90m"
 
+typedef enum _ExecutableType : uint8_t {
+    None = 0,
+    Eboot,
+    Prx,
+    COUNT
+} ExecutableType;
+
 std::map<std::string, std::string> g_FunctionModuleMap;
 std::map<std::string, std::vector<std::string>> g_ModuleLibraryMap;
 bool g_Verbose = false;
@@ -48,6 +55,7 @@ void PrintHelp() {
     std::cout << "\t-o, --output <output converted OELF file>" << std::endl;
     std::cout << "\t-l, --library-path <path to SDK library file stubs>" << std::endl;
     std::cout << "\t-r, --overrides-path <overrides json file>" << std::endl;
+    std::cout << "\t-t, --type <eboot/prx>" << std::endl;
     std::cout << std::endl;
 
     std::cout << "\t-v, --verbose" << std::endl;
@@ -68,7 +76,8 @@ int main(int p_ArgCount, char* p_Args[])
         "-i", "--input",
         "-o", "--output",
         "-l", "--library-path",
-        "-r", "--overrides-path"
+        "-r", "--overrides-path",
+        "-t", "--type",
         "-h", "--help"
     });
 
@@ -92,7 +101,7 @@ int main(int p_ArgCount, char* p_Args[])
 
     // Get the input file path
     if (!(cmdl({"-i", "--input"}) >> s_InputFilePath)) {
-        std::cerr << std::format("{}err: input file path is required with -i or --input{}", KRED, KNRM) << std::endl;
+        std::cerr << std::format("{}err: input file path is required with -i or --input.{}", KRED, KNRM) << std::endl;
         return -1;
     } else {
         // Validate that the input file exists
@@ -104,7 +113,7 @@ int main(int p_ArgCount, char* p_Args[])
 
     // Get the output file path
     if (!(cmdl({"-o", "--output"}) >> s_OutputFilePath)) {
-        std::cerr << std::format("{}err: output file path is required with -o or --output{}", KRED, KNRM) << std::endl;
+        std::cerr << std::format("{}err: output file path is required with -o or --output.{}", KRED, KNRM) << std::endl;
         return -2;
     }
 
@@ -119,6 +128,7 @@ int main(int p_ArgCount, char* p_Args[])
         }
     }
 
+    // Get the overrides path
     if (!(cmdl({"-r", "--overrides-path"}) >> s_OverridesPath)) {
         if (g_Verbose)
             std::cout << std::format("{}info: no overrides file provided.{}", KGRY, KNRM) << std::endl;
@@ -128,6 +138,27 @@ int main(int p_ArgCount, char* p_Args[])
             std::cerr << std::format("{}err: overrides file ({}) does not exist.{}", KRED, s_OverridesPath, KNRM) << std::endl;
             return -4;
         }
+    }
+
+    // Get the executable type
+    std::string s_OutputExecutableType;
+    ExecutableType s_ExecutableType = ExecutableType::None;
+    if (!(cmdl("-t", "--type") >> s_OutputExecutableType)) {
+        std::cerr << std::format("{}err: format type not specified, must be eboot/prx.{}", KRED, KNRM);
+        return -5;
+    }
+
+    // Conver to lowercase
+    std::ranges::transform(s_OutputExecutableType, s_OutputExecutableType.begin(), ::tolower);
+
+    // Check if we have a prx or eboot and set the value accordingly, this will be required later on
+    if (s_OutputExecutableType == "prx")
+        s_ExecutableType = ExecutableType::Prx;
+    else if (s_OutputExecutableType == "eboot")
+        s_ExecutableType = ExecutableType::Eboot;
+    else {
+        std::cerr << std::format("{}err: format type ({}) is unrecognized.{}", KRED, s_OutputExecutableType, KNRM);
+        return -6;
     }
 
     // Load all of our shared libraries
@@ -258,7 +289,7 @@ int main(int p_ArgCount, char* p_Args[])
                     continue;
 
                 if (g_Verbose)
-                    std::cout << std::format("{}info: found ({}) in Module ({}) Library ({}){}", KGRY, s_ImportSymbol, s_SharedElfInfo->GetModuleName(), s_SharedElfInfo->GetLibraryName(), KNRM) << std::endl;
+                    std::cout << std::format("{}info: found ({}) in Module ({}) Library ({}).{}", KGRY, s_ImportSymbol, s_SharedElfInfo->GetModuleName(), s_SharedElfInfo->GetLibraryName(), KNRM) << std::endl;
 
                 // Attempt to get a mapping (if it exists)
                 auto s_MappingIt = std::ranges::find_if(s_ModuleLibraryMappings, [&](const std::shared_ptr<ModuleLibraryMapping> &p_Mapping) {
