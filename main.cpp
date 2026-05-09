@@ -164,7 +164,8 @@ int main(int p_ArgCount, char* p_Args[])
     // Load all of our shared libraries
     auto s_SharedObjectFiles= LoadLibraries(std::filesystem::path(s_LibraryPath));
     if (s_SharedObjectFiles.empty()) {
-        std::cout << std::format("{}warn: The path '{}' contains no libraries.{}", KYEL, s_LibraryPath, KNRM) << std::endl;
+        if (!s_LibraryPath.empty())
+            std::cout << std::format("{}warn: The path '{}' contains no libraries.{}", KYEL, s_LibraryPath, KNRM) << std::endl;
     }
     else {
         for (auto& s_SharedLibraryInfo : s_SharedObjectFiles) {
@@ -727,6 +728,11 @@ std::vector<std::shared_ptr<ElfInfo>> LoadLibraries(const std::filesystem::path&
 {
     std::error_code s_Error;
     std::vector<std::shared_ptr<ElfInfo>> s_Libraries;
+
+    // Handle the case where no Library path was provided
+    if (p_Path.empty()) {
+        return s_Libraries;
+    }
 
     // Check if the path exists
     if (!std::filesystem::exists(p_Path)) {
