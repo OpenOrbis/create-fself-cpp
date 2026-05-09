@@ -609,14 +609,14 @@ int main(int p_ArgCount, char* p_Args[])
     // Add our nid table
     WriteToBuffer(s_FinalData, s_ImportIdData.data(), s_ImportIdData.size());
 
-    // TODO: Handle DT_SCE_MODULE_INFO
+    // Handle DT_SCE_MODULE_INFO
     ELFIO::Elf64_Dyn s_SceModuleInfo = {
         .d_tag = DT_SCE_MODULE_INFO, // DT_SCE_MODULE_INFO
         .d_un = {
-            .d_val = 0 // This points to the module name of this executable in the dynlib table
+            .d_val = 0 // TODO: This points to the module name of this executable in the dynlib table
         }
     };
-    // TODO: HANDLE DT_SCE_MODULE_ATTR
+    // HANDLE DT_SCE_MODULE_ATTR
     ELFIO::Elf64_Dyn s_SceModuleAttr = {
         .d_tag = DT_SCE_MODULE_ATTR, // DT_SCE_MODULE_ATTR
         .d_un = {
@@ -639,16 +639,10 @@ int main(int p_ArgCount, char* p_Args[])
         }
     };
 
-    // TODO: Foreach DT_NEEDED we need to create a SCE_NEEDED_MODULE
-    // TODO: The entire block has to be compiled all at once
-
 #if defined(DEBUG)
     std::ofstream("importiddata.bin", std::ios::binary).write(reinterpret_cast<const char*>(s_ImportIdData.data()), static_cast<std::streamsize>(s_ImportIdData.size()));
     std::ofstream("dynlibdata.bin", std::ios::binary).write(reinterpret_cast<const char*>(s_FinalData.data()), static_cast<std::streamsize>(s_FinalData.size()));
 #endif
-
-    // TODO: Add the sce import entries to the ELF
-    // Validate we have a dynamic section
 
     // Get the sections count
     const auto s_InputElfSectionsCount = s_InputElf.sections.size();
@@ -671,6 +665,11 @@ int main(int p_ArgCount, char* p_Args[])
         // Manually add fingerprint
         s_Dynamic.insert_entry(0, s_SceFingerprint.d_tag, s_SceFingerprint.d_un.d_val);
 
+        // Manually add SCE_MODULE_INFO
+        s_Dynamic.insert_entry(0, s_SceModuleInfo.d_tag, s_SceModuleInfo.d_un.d_val);
+        s_Dynamic.insert_entry(0, s_SceModuleAttr.d_tag, s_SceModuleAttr.d_un.d_val);
+
+        // Add the sce import entries to the ELF
         for (auto& s_SceImportEntry : s_SceImportEntries) {
             s_Dynamic.insert_entry(0, s_SceImportEntry.d_tag, s_SceImportEntry.d_un.d_val);
         }
