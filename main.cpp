@@ -673,6 +673,25 @@ int main(int p_ArgCount, char* p_Args[])
         for (auto& s_SceImportEntry : s_SceImportEntries) {
             s_Dynamic.insert_entry(0, s_SceImportEntry.d_tag, s_SceImportEntry.d_un.d_val);
         }
+
+        // We need to update the DT_FLAGS if we are building a prx
+        if (s_ExecutableType == ExecutableType::Prx) {
+            const auto s_DynamicEntryCount = s_Dynamic.get_entries_num();
+
+            for (auto s_DynamicIndex = 0; s_DynamicIndex < s_DynamicEntryCount; s_DynamicIndex++) {
+                std::string s_DynamicStr;
+                ELFIO::Elf_Xword s_DynamicTag = 0;
+                ELFIO::Elf_Xword s_DynamicValue = 0;
+                if (!s_Dynamic.get_entry(s_DynamicIndex, s_DynamicTag, s_DynamicValue, s_DynamicStr))
+                    continue;
+
+                if (s_DynamicTag != ELFIO::DT_FLAGS)
+                    continue;
+
+                // TODO: Update the DT_FLAGS entry with
+                // ELFIO::DF_TEXTREL
+            }
+        }
     }
 
     // Add the dynlib segment and section
