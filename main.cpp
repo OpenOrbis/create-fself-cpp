@@ -107,29 +107,29 @@ int main(int p_ArgCount, char* p_Args[])
 
     // Get the input file path
     if (!(cmdl({"-i", "--input"}) >> s_InputFilePath)) {
-        std::cerr << std::format("{}err: input file path is required with -i or --input.{}", KRED, KNRM) << std::endl;
+        std::cerr << std::format("{}err: input file path is required with -i or --input.{}", KERROR, KNRM) << std::endl;
         return -1;
     } else {
         // Validate that the input file exists
         if (!std::filesystem::exists(s_InputFilePath)) {
-            std::cerr << std::format("{}err: inptu file ({}) does not exist.{}", KRED, s_InputFilePath, KNRM) << std::endl;
+            std::cerr << std::format("{}err: inptu file ({}) does not exist.{}", KERROR, s_InputFilePath, KNRM) << std::endl;
             return -1;
         }
     }
 
     // Get the output file path
     if (!(cmdl({"-o", "--output"}) >> s_OutputFilePath)) {
-        std::cerr << std::format("{}err: output file path is required with -o or --output.{}", KRED, KNRM) << std::endl;
+        std::cerr << std::format("{}err: output file path is required with -o or --output.{}", KERROR, KNRM) << std::endl;
         return -2;
     }
 
     // Get the library path
     if (!(cmdl({"-l", "--library-path"}) >> s_LibraryPath)) {
-        std::cout << std::format("{}warn: no library path is found, are you sure this is intended behavior?{}", KYEL, KNRM) << std::endl;
+        std::cout << std::format("{}warn: no library path is found, are you sure this is intended behavior?{}", KWARN, KNRM) << std::endl;
     } else {
         // Validate that the library path exists
         if (!std::filesystem::is_directory(s_LibraryPath)) {
-            std::cerr << std::format("{}err: library path ({}) does not exist.{}", KRED, s_LibraryPath, KNRM) << std::endl;
+            std::cerr << std::format("{}err: library path ({}) does not exist.{}", KERROR, s_LibraryPath, KNRM) << std::endl;
             return -3;
         }
     }
@@ -137,11 +137,11 @@ int main(int p_ArgCount, char* p_Args[])
     // Get the overrides path
     if (!(cmdl({"-r", "--overrides-path"}) >> s_OverridesPath)) {
         if (g_Verbose)
-            std::cout << std::format("{}info: no overrides file provided.{}", KGRY, KNRM) << std::endl;
+            std::cout << std::format("{}info: no overrides file provided.{}", KINFO, KNRM) << std::endl;
     } else {
         // Validate that the overrides file exists
         if (!std::filesystem::exists(s_OverridesPath)) {
-            std::cerr << std::format("{}err: overrides file ({}) does not exist.{}", KRED, s_OverridesPath, KNRM) << std::endl;
+            std::cerr << std::format("{}err: overrides file ({}) does not exist.{}", KERROR, s_OverridesPath, KNRM) << std::endl;
             return -4;
         }
     }
@@ -150,7 +150,7 @@ int main(int p_ArgCount, char* p_Args[])
     std::string s_OutputExecutableType;
     ExecutableType s_ExecutableType = ExecutableType::None;
     if (!(cmdl("-t", "--type") >> s_OutputExecutableType)) {
-        std::cerr << std::format("{}err: format type not specified, must be eboot/prx.{}", KRED, KNRM);
+        std::cerr << std::format("{}err: format type not specified, must be eboot/prx.{}", KERROR, KNRM);
         return -5;
     }
 
@@ -163,7 +163,7 @@ int main(int p_ArgCount, char* p_Args[])
     else if (s_OutputExecutableType == "eboot")
         s_ExecutableType = ExecutableType::Eboot;
     else {
-        std::cerr << std::format("{}err: format type ({}) is unrecognized.{}", KRED, s_OutputExecutableType, KNRM);
+        std::cerr << std::format("{}err: format type ({}) is unrecognized.{}", KERROR, s_OutputExecutableType, KNRM);
         return -6;
     }
 
@@ -171,7 +171,7 @@ int main(int p_ArgCount, char* p_Args[])
     auto s_SharedObjectFiles= LoadLibraries(std::filesystem::path(s_LibraryPath));
     if (s_SharedObjectFiles.empty()) {
         if (!s_LibraryPath.empty())
-            std::cout << std::format("{}warn: The path '{}' contains no libraries.{}", KYEL, s_LibraryPath, KNRM) << std::endl;
+            std::cout << std::format("{}warn: The path '{}' contains no libraries.{}", KWARN, s_LibraryPath, KNRM) << std::endl;
     }
     else {
         for (auto& s_SharedLibraryInfo : s_SharedObjectFiles) {
@@ -232,7 +232,7 @@ int main(int p_ArgCount, char* p_Args[])
         // Get the module name
         const auto s_ModuleName = s_SharedObjectInfo->GetModuleName();
         if (s_ModuleName.empty()) {
-            std::cerr << std::format("{}err: shared object file: ({}) does not have a module name.{}", KRED, s_SharedObjectInfo->GetFileLocation(), KNRM) << std::endl;
+            std::cerr << std::format("{}err: shared object file: ({}) does not have a module name.{}", KERROR, s_SharedObjectInfo->GetFileLocation(), KNRM) << std::endl;
             continue;
         }
 
@@ -267,7 +267,7 @@ int main(int p_ArgCount, char* p_Args[])
                     continue;
 
                 if (g_Verbose)
-                    std::cout << std::format("{}info: found {} in Module: ({}) Library ({}).{}", KGRY, s_ImportSymbol, s_SharedElfInfo->GetModuleName(), s_SharedElfInfo->GetLibraryName(), KNRM) << std::endl;
+                    std::cout << std::format("{}info: found {} in Module: ({}) Library ({}).{}", KINFO, s_ImportSymbol, s_SharedElfInfo->GetModuleName(), s_SharedElfInfo->GetLibraryName(), KNRM) << std::endl;
 
                 // Attempt to get a mapping (if it exists)
                 auto s_MappingIt = std::ranges::find_if(s_ModuleLibraryMappings, [&](const std::shared_ptr<ModuleLibraryMapping> &p_Mapping) {
@@ -303,7 +303,7 @@ int main(int p_ArgCount, char* p_Args[])
                     continue;
 
                 if (g_Verbose)
-                    std::cout << std::format("{}info: found ({}) in Module ({}) Library ({}).{}", KGRY, s_ImportSymbol, s_SharedElfInfo->GetModuleName(), s_SharedElfInfo->GetLibraryName(), KNRM) << std::endl;
+                    std::cout << std::format("{}info: found ({}) in Module ({}) Library ({}).{}", KINFO, s_ImportSymbol, s_SharedElfInfo->GetModuleName(), s_SharedElfInfo->GetLibraryName(), KNRM) << std::endl;
 
                 // Attempt to get a mapping (if it exists)
                 auto s_MappingIt = std::ranges::find_if(s_ModuleLibraryMappings, [&](const std::shared_ptr<ModuleLibraryMapping> &p_Mapping) {
@@ -354,13 +354,13 @@ int main(int p_ArgCount, char* p_Args[])
     }
 
     if (s_LibKernelCount > 1) {
-        std::cerr << std::format("{}err: you cannot link 2 kinds of libkernel into the same project.{}", KRED, KNRM) << std::endl;
+        std::cerr << std::format("{}err: you cannot link 2 kinds of libkernel into the same project.{}", KERROR, KNRM) << std::endl;
         return -5;
     }
 
     // Check to see if any libkernel was found
     if (s_FoundLibKernel == nullptr) {
-        std::cout << std::format("{}warn: no libkernel was found.{}", KYEL, KNRM) << std::endl;
+        std::cout << std::format("{}warn: no libkernel was found.{}", KWARN, KNRM) << std::endl;
     }
 
     // This is cooked, but this is discrete ordering of libkernel*, and libc.
@@ -373,7 +373,7 @@ int main(int p_ArgCount, char* p_Args[])
     });
 
     if (s_LibCIt == s_ModuleLibraryMappings.end()) {
-        std::cout << std::format("{}warn: no libc was found.{}", KYEL, KNRM) << std::endl;
+        std::cout << std::format("{}warn: no libc was found.{}", KWARN, KNRM) << std::endl;
     } else {
         s_FoundLibc = *s_LibCIt;
     }
@@ -521,7 +521,7 @@ int main(int p_ArgCount, char* p_Args[])
         auto s_ModuleIndexIt = std::ranges::find(s_ModuleOrder, s_ModuleName);
         auto s_ModuleIndex = (s_ModuleIndexIt == s_ModuleOrder.end()) ? std::string::npos : static_cast<std::size_t>(s_ModuleIndexIt - s_ModuleOrder.begin());
         if (s_ModuleIndex == std::string::npos) {
-            std::cerr << std::format("{}err: {} doesn't exist in module order.{}", KRED, s_ModuleName, KNRM) << std::endl;
+            std::cerr << std::format("{}err: {} doesn't exist in module order.{}", KERROR, s_ModuleName, KNRM) << std::endl;
             return -6;
         }
 
@@ -529,7 +529,7 @@ int main(int p_ArgCount, char* p_Args[])
         auto s_LibraryIndexIt = std::ranges::find(s_ParsedLibraryOrder, s_LibraryName);
         auto s_LibraryIndex = s_LibraryIndexIt == s_ParsedLibraryOrder.end() ? std::string::npos : static_cast<std::size_t>(s_LibraryIndexIt - s_ParsedLibraryOrder.begin());
         if (s_LibraryIndex == std::string::npos) {
-            std::cerr << std::format("{}err: {} initial library does exist in library order.{}", KRED, s_ModuleName, KNRM) << std::endl;
+            std::cerr << std::format("{}err: {} initial library does exist in library order.{}", KERROR, s_ModuleName, KNRM) << std::endl;
             return -7;
         }
 
@@ -730,11 +730,11 @@ int main(int p_ArgCount, char* p_Args[])
 
     // Validate the ELF is somewhat correct
     if (auto s_ValidationLog = s_InputElf.validate(); !s_ValidationLog.empty() && g_Verbose)
-        std::cout << std::format("{}info: validation returned ({}).{}", KYEL, s_ValidationLog, KNRM) << std::endl;
+        std::cout << std::format("{}info: validation returned ({}).{}", KINFO, s_ValidationLog, KNRM) << std::endl;
 
     // Save the output elf file
     if (!s_InputElf.save(s_OutputFilePath)) {
-        std::cerr << "err: could not save output elf." << std::endl;
+        std::cerr << std::format("{}err: could not save output elf.{}", KERROR, KNRM) << std::endl;
         return -8;
     }
     return 0;
@@ -752,13 +752,13 @@ std::vector<std::shared_ptr<ElfInfo>> LoadLibraries(const std::filesystem::path&
 
     // Check if the path exists
     if (!std::filesystem::exists(p_Path)) {
-        std::cerr << "ERROR: The path '" << p_Path << "' does not exist." << std::endl;
+        std::cerr << std::format("{}err: The path '{}' does not exist.{}", KERROR, p_Path, KNRM) << std::endl;
         return s_Libraries;
     }
 
     // Check if the path is a directory
     if (!std::filesystem::is_directory(p_Path)) {
-        std::cerr << "ERROR: The path '" << p_Path << "' is not a directory." << std::endl;
+        std::cerr << std::format("{}err: The path '{}' is not a directory.{}", KERROR, p_Path, KNRM) << std::endl;
         return s_Libraries;
     }
 
@@ -901,7 +901,7 @@ bool GetSceElfType(const ELFIO::elfio &p_Elf, ELFIO::Elf_Half& p_DeterminedType)
     // Check if this is an ET_REL
     if (s_InputElfType == ELFIO::ET_REL && s_SegmentCount == 0) {
         p_DeterminedType = ELFIO::DT_REL;
-        std::cout << std::format("{}warn: input elf is of type DT_REL, this is not normal and should be checked.\n{}", KYEL, KNRM) << std::endl;
+        std::cout << std::format("{}warn: input elf is of type DT_REL, this is not normal and should be checked.{}", KWARN, KNRM) << std::endl;
         return true;
     }
 
@@ -922,7 +922,7 @@ bool GetSceElfType(const ELFIO::elfio &p_Elf, ELFIO::Elf_Half& p_DeterminedType)
 
     // Check for static executable
     if (s_InputElfType == ELFIO::ET_EXEC && !s_InterpFound && !s_DynamicFound) {
-        std::cout << std::format("{}info: Input ELF type mapped to ET_SCE_EXEC.{}\n", KINFO, KNRM) << std::endl;
+        std::cout << std::format("{}info: Input ELF type mapped to ET_SCE_EXEC.{}", KINFO, KNRM) << std::endl;
         p_DeterminedType = ET_SCE_EXEC;
         return true;
     }
@@ -933,27 +933,27 @@ bool GetSceElfType(const ELFIO::elfio &p_Elf, ELFIO::Elf_Half& p_DeterminedType)
     // The loader maps in/resolves shared libraries, but the executable itself doesn't move
     // ASLR cannot apply to executables own code/data only to the stack, heap, shared librares
     if (s_InputElfType == ELFIO::ET_EXEC && s_InterpFound && s_DynamicFound) {
-        std::cout << std::format("{}info: Input ELF type mapped to ET_SCE_EXEC_ASLR.{}\n", KINFO, KNRM) << std::endl;
+        std::cout << std::format("{}info: Input ELF type mapped to ET_SCE_EXEC_ASLR.{}", KINFO, KNRM) << std::endl;
         p_DeterminedType = ET_SCE_EXEC_ASLR; // Is this correct?
         return true;
     }
 
     // Check for PIE/ASLR executable
     if (s_InputElfType == ELFIO::ET_DYN && s_InterpFound && s_DynamicFound) {
-        std::cout << std::format("{}info: Input ELF type mapped to ET_SCE_DYNAMIC.{}\n", KINFO, KNRM) << std::endl;
+        std::cout << std::format("{}info: Input ELF type mapped to ET_SCE_DYNAMIC.{}", KINFO, KNRM) << std::endl;
         p_DeterminedType = ET_SCE_DYNAMIC;
         return true;
     }
 
     // Check for shared library
     if (s_InputElfType == ELFIO::ET_DYN && !s_InterpFound && s_DynamicFound) {
-        std::cout << std::format("{}info: Input ELF type mapped to ET_SCE_DYNAMIC.{}\n", KINFO, KNRM) << std::endl;
+        std::cout << std::format("{}info: Input ELF type mapped to ET_SCE_DYNAMIC.{}", KINFO, KNRM) << std::endl;
         p_DeterminedType = ET_SCE_DYNAMIC;
         return true;
     }
 
     // We could not automatically determine the elf type
-    std::cerr << std::format("{}err: could not auto-determine elf type.{}\n", KERROR, KNRM) << std::endl;
+    std::cerr << std::format("{}err: could not auto-determine elf type.{}", KERROR, KNRM) << std::endl;
 
     return false;
 }
