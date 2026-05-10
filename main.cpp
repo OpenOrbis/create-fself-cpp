@@ -112,7 +112,7 @@ int main(int p_ArgCount, char* p_Args[])
     } else {
         // Validate that the input file exists
         if (!std::filesystem::exists(s_InputFilePath)) {
-            std::cerr << std::format("{}err: inptu file ({}) does not exist.{}", KERROR, s_InputFilePath, KNRM) << std::endl;
+            std::cerr << std::format("{}err: input file ({}) does not exist.{}", KERROR, s_InputFilePath, KNRM) << std::endl;
             return -1;
         }
     }
@@ -711,7 +711,7 @@ int main(int p_ArgCount, char* p_Args[])
     // Add the dynlib segment and section
     ELFIO::section* s_DynlibSection = s_InputElf.sections.add(".dynlibdata");
     s_DynlibSection->set_type(ELFIO::SHT_PROGBITS);
-    s_DynlibSection->set_flags(ELFIO::SHF_ALLOC);
+    s_DynlibSection->set_flags(ELFIO::SHF_STRINGS);
     s_DynlibSection->set_addr_align(0x10);
 
     s_DynlibSection->set_data(reinterpret_cast<const char *>(s_FinalData.data()), s_FinalData.size());
