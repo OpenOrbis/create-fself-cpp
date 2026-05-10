@@ -752,13 +752,13 @@ std::vector<std::shared_ptr<ElfInfo>> LoadLibraries(const std::filesystem::path&
 
     // Check if the path exists
     if (!std::filesystem::exists(p_Path)) {
-        std::cerr << std::format("{}err: The path '{}' does not exist.{}", KERROR, p_Path, KNRM) << std::endl;
+        std::cerr << std::format("{}err: The path '{}' does not exist.{}", KERROR, p_Path.string(), KNRM) << std::endl;
         return s_Libraries;
     }
 
     // Check if the path is a directory
     if (!std::filesystem::is_directory(p_Path)) {
-        std::cerr << std::format("{}err: The path '{}' is not a directory.{}", KERROR, p_Path, KNRM) << std::endl;
+        std::cerr << std::format("{}err: The path '{}' is not a directory.{}", KERROR, p_Path.string(), KNRM) << std::endl;
         return s_Libraries;
     }
 
