@@ -6,15 +6,46 @@
 #define CREATE_FSELF_CPP_SCEHEADERS_HPP
 #include <cstdint>
 
-#define DT_SCE_MODULE_INFO 0x6100000D
-#define DT_SCE_IMPORT_LIB_ATTR 0x61000019
-#define DT_SCE_IMPORT_LIB 0x61000015
-#define DT_SCE_NEEDED_MODULE 0x6100000F
-#define DT_SCE_MODULE_ATTR 0x61000011
-#define DT_SCE_FILENAME 0x61000009
-#define DT_SCE_FINGERPRINT 0x61000007
+// Dynamic types
+enum {
+    DT_SCE_FINGERPRINT      = 0x61000007,
+    DT_SCE_FILENAME         = 0x61000009,
+    DT_SCE_MODULE_INFO      = 0x6100000D,
+    DT_SCE_NEEDED_MODULE    = 0x6100000F,
+    DT_SCE_MODULE_ATTR      = 0x61000011,
+    DT_SCE_IMPORT_LIB       = 0x61000015,
+    DT_SCE_IMPORT_LIB_ATTR  = 0x61000019,
+};
 
-#define PT_SCE_DYNLIBDATA 0x61000000
+// Program header types
+enum {
+    PT_SCE_DYNLIBDATA       = 0x61000000
+};
+
+
+// ELF Types
+// https://github.com/red-prig/fpPS4/blob/04cefd43e6fddd1ab033e7980cd356d14c964905/sys/sys_types.pas#L35
+// https://github.com/toxxic407/Brew/blob/master/make_fself.py
+// https://www.psdevwiki.com/ps4/SELF_-_SPRX
+enum {
+    // EBOOT without ASLR
+    ET_SCE_EXEC         = 0xFE00,
+
+    //
+    ET_SCE_REPLAY_EXEC  = 0xFE01,
+
+    //
+    ET_SCE_RELEXEC      = 0xFE04,
+
+    //
+    ET_SCE_STUBLIB      = 0xFE0C,
+
+    // EBOOT with ASLR
+    ET_SCE_EXEC_ASLR    = 0xFE10,
+
+    // Dynamic executable/shared library
+    ET_SCE_DYNAMIC      = 0xFE18,
+};
 
 typedef struct _SceModuleInfo {
     union {
@@ -57,5 +88,70 @@ typedef struct _SceComment {
     uint32_t PathLength;
     char Path[0]; // Length: PathLength
 } SceComment;
+
+typedef enum _SceProgramType : uint8_t {
+    // PS4UPDATEx.PUP (decrypted) where x is a non-null unsigned integer
+    PUP = 0x0,
+
+    // NPDRM SELF/fSELF (eboot.bin, .self)
+    NPDRM = 0x8,
+
+    // .sprx, .sdll, .sexe
+    PLUGIN = 0x9,
+    KERNEL = 0xC,
+    SECURE_MODULE = 0xE,
+    SECURE_KERNEL = 0xF
+} SceProgramType;
+
+// https://github.com/OpenOrbis/create-fself/blob/master/pkg/fself/Structures.go#L4
+typedef struct _SceSelfHeader {
+    uint32_t Magic; // Always 0x4F 0x15 0x3D 0x1D
+    uint8_t Version;
+    uint8_t Mode;
+    uint8_t Endian;
+    uint8_t Attributes;
+    uint32_t KeyType;
+    uint16_t HeaderSize;
+    uint16_t MetaSize;
+    uint64_t FileSize;
+    uint16_t NumEntries;
+    uint16_t Flags;
+} SceSelfHeader;
+
+// SelfEntry is the SELF entry structure, which contains metadata information. There are usually two per segment.
+typedef struct _SceSelfEntry {
+    uint64_t Properties;
+    uint64_t Offset;
+    uint64_t FileSize;
+    uint64_t MemorySize;
+} SceSelfEntry;
+
+// SelfEntryInfo is similar to SelfEntry, however it contains a Data field to keep track of segment data.
+// NOTE: THIS CANNOT BE SERIALIZED AS-IS
+typedef struct _SceSelfEntryInfo {
+    uint64_t Properties;
+    uint64_t Offset;
+    uint64_t FileSize;
+    uint64_t MemorySize;
+    std::vector<uint8_t> Data;
+} SceSelfEntryInfo;
+
+// SelfNpdrmControlBlock contains the structure for the NPDRM control blow, which includes the type and content ID
+typedef struct _SceSelfNpdrmControlBlock {
+    uint16_t Type;
+    uint8_t Unknown02[0x0E];
+    uint8_t ContentId[0x13];
+    uint8_t Padding[0x0D];
+} SceSelfNpdrmControlBlock;
+
+// SelfExtendedInfo contains app-specific information about the SELF, including the paid type, app type, app/fw
+// version, and the sha256 digest.
+typedef struct _SceSelfExtendedInfo {
+    uint64_t Paid;
+    uint64_t Type;
+    uint64_t AppVersion;
+    uint64_t FirmwareVersion;
+    uint8_t Digest[0x20];
+} SceSelfExtendedInfo;
 
 #endif //CREATE_FSELF_CPP_SCEHEADERS_HPP

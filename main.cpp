@@ -21,6 +21,11 @@
 #define KWHT  "\x1B[37m"
 #define KGRY  "\x1b[90m"
 
+#define KINFO KCYN
+#define KDEBUG KGRY
+#define KWARN KYEL
+#define KERROR KRED
+
 typedef enum _ExecutableType : uint8_t {
     None = 0,
     Eboot,
@@ -37,6 +42,7 @@ std::string GenerateFingerprint();
 char EncodeIndex(uint32_t p_Index);
 std::string EncodeName(std::string p_Name);
 std::string base64_encode(std::span<const uint8_t> in);
+bool GetSceElfType(const ELFIO::elfio& p_Elf, ELFIO::Elf_Half& p_DeterminedType);
 
 template <typename T>
 void WriteToBuffer(std::vector<uint8_t>& p_Data, T* p_Value, const std::size_t p_ValueSize = sizeof(*p_Value)) {
@@ -205,8 +211,15 @@ int main(int p_ArgCount, char* p_Args[])
     }
 #endif
 
+    // Open our input elf for reading
     ElfInfo s_InputElfInfo(s_InputFilePath);
     auto& s_InputElf = s_InputElfInfo.GetElfFile();
+
+    ELFIO::Elf_Half s_ElfType = ELFIO::ET_NONE;
+    if (!GetSceElfType(s_InputElf, s_ElfType)) {
+        std::cerr << std::format("{}err: could not determine elf type.{}", KERROR, KNRM) << std::endl;
+        return -7;
+    }
 
     auto s_NeededLibraries = s_InputElfInfo.GetNeededLibraries(); // Gets the list of the library minus the .so extension
     std::vector<std::string> s_FilteredNeededLibraries;
@@ -712,6 +725,9 @@ int main(int p_ArgCount, char* p_Args[])
     s_DynlibSegment->set_align(0x10);
     s_DynlibSegment->add_section_index(s_DynlibSection->get_index(), s_DynlibSection->get_addr_align());
 
+    // Update the ELF type
+    s_InputElf.set_type(s_ElfType);
+
     // Validate the ELF is somewhat correct
     if (auto s_ValidationLog = s_InputElf.validate(); !s_ValidationLog.empty() && g_Verbose)
         std::cout << std::format("{}info: validation returned ({}).{}", KYEL, s_ValidationLog, KNRM) << std::endl;
@@ -873,4 +889,71 @@ std::string base64_encode(std::span<const uint8_t> in) {
         }
     }
     return out;
+}
+
+bool GetSceElfType(const ELFIO::elfio &p_Elf, ELFIO::Elf_Half& p_DeterminedType) {
+    const auto s_InputElfType = p_Elf.get_type();
+    const auto s_SegmentCount = p_Elf.segments.size();
+
+    bool s_InterpFound = false;
+    bool s_DynamicFound = false;
+
+    // Check if this is an ET_REL
+    if (s_InputElfType == ELFIO::ET_REL && s_SegmentCount == 0) {
+        p_DeterminedType = ELFIO::DT_REL;
+        std::cout << std::format("{}warn: input elf is of type DT_REL, this is not normal and should be checked.\n{}", KYEL, KNRM) << std::endl;
+        return true;
+    }
+
+    for (auto s_SegmentIndex = 0; s_SegmentIndex < s_SegmentCount; ++s_SegmentIndex) {
+        const auto& s_Segment = p_Elf.segments[s_SegmentIndex];
+
+        switch (s_Segment->get_type()) {
+            case ELFIO::PT_DYNAMIC:
+                s_DynamicFound = true;
+                break;
+            case ELFIO::PT_INTERP:
+                s_InterpFound = true;
+                break;
+            default:
+                break;
+        }
+    }
+
+    // Check for static executable
+    if (s_InputElfType == ELFIO::ET_EXEC && !s_InterpFound && !s_DynamicFound) {
+        std::cout << std::format("{}info: Input ELF type mapped to ET_SCE_EXEC.{}\n", KINFO, KNRM) << std::endl;
+        p_DeterminedType = ET_SCE_EXEC;
+        return true;
+    }
+
+    // Check for dynamic executable
+    // Dynamic ET_EXEC has a fixed absolute VA at link type
+    // This means the kernel *must* load at the exact address
+    // The loader maps in/resolves shared libraries, but the executable itself doesn't move
+    // ASLR cannot apply to executables own code/data only to the stack, heap, shared librares
+    if (s_InputElfType == ELFIO::ET_EXEC && s_InterpFound && s_DynamicFound) {
+        std::cout << std::format("{}info: Input ELF type mapped to ET_SCE_EXEC_ASLR.{}\n", KINFO, KNRM) << std::endl;
+        p_DeterminedType = ET_SCE_EXEC_ASLR; // Is this correct?
+        return true;
+    }
+
+    // Check for PIE/ASLR executable
+    if (s_InputElfType == ELFIO::ET_DYN && s_InterpFound && s_DynamicFound) {
+        std::cout << std::format("{}info: Input ELF type mapped to ET_SCE_DYNAMIC.{}\n", KINFO, KNRM) << std::endl;
+        p_DeterminedType = ET_SCE_DYNAMIC;
+        return true;
+    }
+
+    // Check for shared library
+    if (s_InputElfType == ELFIO::ET_DYN && !s_InterpFound && s_DynamicFound) {
+        std::cout << std::format("{}info: Input ELF type mapped to ET_SCE_DYNAMIC.{}\n", KINFO, KNRM) << std::endl;
+        p_DeterminedType = ET_SCE_DYNAMIC;
+        return true;
+    }
+
+    // We could not automatically determine the elf type
+    std::cerr << std::format("{}err: could not auto-determine elf type.{}\n", KERROR, KNRM) << std::endl;
+
+    return false;
 }
