@@ -1,46 +1,33 @@
-/*
-    There are a few oddities that need to be handled
-
-    red_prig — 2/8/26, 11:47 AM
-    PS4 strictly checks and allows only one instance of each segment:
-    LOAD      X_R
-    SCE_RELRO __R
-    LOAD      _WR
-*/
-
 OUTPUT_FORMAT("elf64-x86-64")
 OUTPUT_ARCH(i386:x86-64)
 
 PHDRS {
-    /* LOAD X_R */
-    ph_text     PT_LOAD     FLAGS(0x5);
-
-    /* SCE_RELRO __R */
-    ph_rodata   PT_LOAD     FLAGS (0x4);
-
-    /* LOAD _WR */
-    ph_data     PT_LOAD     FLAGS (0x6);
-
-    ph_dyn      PT_DYNAMIC  FLAGS (0x6);
-
-    ph_tls      PT_TLS      FLAGS(0x4); /* R only, TLS segment */
+    ph_text   PT_LOAD    FLAGS(0x5);
+    ph_rodata PT_LOAD    FLAGS(0x4);
+    ph_data   PT_LOAD    FLAGS(0x6);
+    ph_dyn    PT_DYNAMIC FLAGS(0x6);
+    ph_tls    PT_TLS     FLAGS(0x4);
 }
 
 SECTIONS {
+    . = SIZEOF_HEADERS;
     PROVIDE_HIDDEN(__image_start = .);
 
-    /* --- R+X -------------------------------------------------- */
-
-    .text : ALIGN(CONSTANT(MAXPAGESIZE)) {
+    . = ALIGN(CONSTANT(MAXPAGESIZE));
+    .text : {
         PROVIDE_HIDDEN(__text_start = .);
         *(.text .text.*)
+        *(.plt)
+        *(.plt.*)
         PROVIDE_HIDDEN(__text_end = .);
     } : ph_text
 
-    /* --- R only ----------------------------------------------- */
-
-    .rodata : ALIGN(CONSTANT(MAXPAGESIZE)) {
-        *(.rodata .rodata.* .gnu.linkonce.r.*)
+    . = ALIGN(CONSTANT(MAXPAGESIZE));
+    .rodata : {
+        PROVIDE_HIDDEN(__rodata_start = .);
+        *(.rodata .rodata.*)
+        *(.gnu.linkonce.r.*)
+        PROVIDE_HIDDEN(__rodata_end = .);
     } : ph_rodata
 
     .eh_frame_hdr : {
@@ -59,7 +46,8 @@ SECTIONS {
         *(.gcc_except_table .gcc_except_table.*)
     } :ph_rodata
 
-    .dynamic : ALIGN(CONSTANT(MAXPAGESIZE)) {
+    . = ALIGN(CONSTANT(MAXPAGESIZE));
+    .dynamic : {
         *(.dynamic)
     } : ph_data : ph_dyn
 
@@ -67,16 +55,16 @@ SECTIONS {
         *(.got)
     } : ph_data
 
-    /* --- R+W -------------------------------------------------- */
-    
     .got.plt : {
         *(.got.plt)
     } : ph_data
 
-    .plt : {
-        *(.plt)
-        *(.plt.*)
-    } : ph_data
+    .data : {
+        PROVIDE_HIDDEN(__data_start = .);
+        *(.data)
+        *(.data.*)
+        PROVIDE_HIDDEN(__data_end = .);
+    } :ph_data
 
     .init_array : {
         PROVIDE_HIDDEN(__init_array_start = .);
@@ -92,29 +80,25 @@ SECTIONS {
         PROVIDE_HIDDEN(__fini_array_end = .);
     } : ph_data
 
-    .data : {
-        *(.data)
-        *(.data.*)
-    } : ph_data
-
-    .bss : {
-        *(.bss)
-        *(.bss.*)
-        *(COMMON)
-    } : ph_data
-
-    /* --- TLS (R only, special PT_TLS segment) ------------------ */
     .tdata : {
         PROVIDE_HIDDEN(__tdata_start = .);
         *(.tdata .tdata.*)
         PROVIDE_HIDDEN(__tdata_end = .);
-    } : ph_data : ph_tls
+    } :ph_data : ph_tls
 
-    .tbss : {
+    .tbss (NOLOAD) : {
         PROVIDE_HIDDEN(__tbss_start = .);
         *(.tbss .tbss.*)
         PROVIDE_HIDDEN(__tbss_end = .);
-    } : ph_data : ph_tls
+    } :ph_data :ph_tls
+
+    .bss (NOLOAD) : {
+        PROVIDE_HIDDEN(__bss_start = .);
+        *(.bss)
+        *(.bss.*)
+        *(COMMON)
+        PROVIDE_HIDDEN(__bss_end = .);
+    } :ph_data
 
     PROVIDE_HIDDEN(__image_end = .);
 }
