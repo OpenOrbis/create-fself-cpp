@@ -518,6 +518,63 @@ int main(int p_ArgCount, char* p_Args[])
     std::ofstream("librarytable.bin", std::ios::binary).write(reinterpret_cast<const char*>(s_LibraryListData.data()), static_cast<std::streamsize>(s_LibraryListData.size()));
 #endif
 
+    // Get the sections count
+    const auto s_InputElfSectionsCount = s_InputElf.sections.size();
+
+    // TODO: Handle symbol table after the NIDs
+
+    std::vector<uint8_t> s_SymbolData;
+
+    // Add the no type entry
+    ELFIO::Elf64_Sym s_NoTypeSym = {
+        .st_name = 0,
+        .st_info = ELFIO::STB_LOCAL | ELFIO::STT_NOTYPE,
+        .st_other = 0,
+        .st_shndx = 0,
+        .st_value = 0,
+        .st_size = 0,
+    };
+
+    WriteToBuffer(s_SymbolData, &s_NoTypeSym, sizeof(s_NoTypeSym));
+
+    // Add section entry
+    ELFIO::Elf64_Sym s_SectionEntrySym = {
+        .st_name = 0,
+        .st_info = ELFIO::STT_SECTION,
+        .st_other = 0,
+        .st_shndx = 0,
+        .st_value = 0,
+        .st_size = 0,
+    };
+    WriteToBuffer(s_SymbolData, &s_SectionEntrySym, sizeof(s_SectionEntrySym));
+
+    // Add external symbol entries
+    for (auto s_InputSectionIndex = 0; s_InputSectionIndex < s_InputElfSectionsCount; s_InputSectionIndex++) {
+        ELFIO::section* s_InputSection = s_InputElf.sections[s_InputSectionIndex];
+
+        // Filter out anything that is not SHT_DYNAMIC with the name .dynamic
+        if (s_InputSection->get_type() != ELFIO::SHT_DYNAMIC ||
+            s_InputSection->get_name() != ".dynamic")
+            continue;
+
+        // Use ELFIO's accessor
+        ELFIO::dynamic_section_accessor s_Dynamic(s_InputElf, s_InputSection);
+
+        const auto s_SymbolCount = s_Dynamic.get_entries_num();
+        for (auto s_SymbolIndex = 0; s_SymbolIndex < s_SymbolCount; s_SymbolIndex++) {
+            ELFIO::Elf_Xword s_Tag = 0;
+            ELFIO::Elf_Xword s_Value = 0;
+            std::string s_String;
+
+            if (!s_Dynamic.get_entry(s_SymbolIndex, s_Tag, s_Value, s_String))
+                continue;
+        }
+    }
+
+#if defined(DEBUG)
+    std::ofstream("symboldata.bin", std::ios::binary).write(reinterpret_cast<const char*>(s_SymbolData.data()), static_cast<std::streamsize>(s_SymbolData.size()));
+#endif
+
     // Iterate each of the symbol mappings and handle overrides
     for (const auto& s_Mapping : s_SortedLibraryMappings) {
 
@@ -634,6 +691,9 @@ int main(int p_ArgCount, char* p_Args[])
     // Add our nid table
     WriteToBuffer(s_FinalData, s_ImportIdData.data(), s_ImportIdData.size());
 
+    // Add the Dynamic Symbols
+    WriteToBuffer(s_FinalData, s_SymbolData.data(), s_SymbolData.size());
+
     // Handle DT_SCE_MODULE_INFO
     ELFIO::Elf64_Dyn s_SceModuleInfo = {
         .d_tag = DT_SCE_MODULE_INFO, // DT_SCE_MODULE_INFO
@@ -669,8 +729,6 @@ int main(int p_ArgCount, char* p_Args[])
     std::ofstream("dynlibdata.bin", std::ios::binary).write(reinterpret_cast<const char*>(s_FinalData.data()), static_cast<std::streamsize>(s_FinalData.size()));
 #endif
 
-    // Get the sections count
-    const auto s_InputElfSectionsCount = s_InputElf.sections.size();
 
     // Iterate all sections
     for (auto s_InputSectionIndex = 0; s_InputSectionIndex < s_InputElfSectionsCount; s_InputSectionIndex++) {
