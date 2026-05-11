@@ -418,8 +418,19 @@ int main(int p_ArgCount, char* p_Args[])
     // Generate a new fingerprint
     auto s_Fingerprint = GenerateFingerprint();
 
+    // NOTE: Fingerprint size should be 0x18 (24)
+    // In BF4, this is 20 bytes + 4 zero's, then a null terminator
+
     // Add the fingerprint to our final dynamic library data
-    WriteToBuffer(s_FinalData, s_Fingerprint.data(), s_FinalData.size());
+    WriteToBuffer(s_FinalData, s_Fingerprint.data(), s_Fingerprint.size());
+
+    // Remaining 4 bytes
+    s_FinalData.push_back(0);
+    s_FinalData.push_back(0);
+    s_FinalData.push_back(0);
+    s_FinalData.push_back(0);
+
+    // Null terminator
     s_FinalData.push_back(0);
 
     // Hold module list data (each module name + .prx)
@@ -807,7 +818,7 @@ std::string GenerateFingerprint() {
     "abcdefghijklmnopqrstuvwxyz";
     static constexpr std::size_t kAlphabetLen = sizeof(kAlphabet) - 1; // exclude '\0'
 
-    std::array<unsigned char, 16> out{};
+    std::array<unsigned char, 20> out{};
 
     // Seed once per thread from OS entropy.
     thread_local std::mt19937_64 rng{ std::random_device{}() };
@@ -895,6 +906,8 @@ bool GetSceElfType(const ELFIO::elfio &p_Elf, ELFIO::Elf_Half& p_DeterminedType)
     const auto s_InputElfType = p_Elf.get_type();
     const auto s_SegmentCount = p_Elf.segments.size();
 
+    const auto s_EntryPoint = p_Elf.get_entry();
+
     bool s_InterpFound = false;
     bool s_DynamicFound = false;
 
@@ -939,14 +952,14 @@ bool GetSceElfType(const ELFIO::elfio &p_Elf, ELFIO::Elf_Half& p_DeterminedType)
     }
 
     // Check for PIE/ASLR executable
-    if (s_InputElfType == ELFIO::ET_DYN && s_InterpFound && s_DynamicFound) {
-        std::cout << std::format("{}info: Input ELF type mapped to ET_SCE_DYNAMIC.{}", KINFO, KNRM) << std::endl;
-        p_DeterminedType = ET_SCE_DYNAMIC;
+    if (s_InputElfType == ELFIO::ET_DYN && s_DynamicFound && s_EntryPoint != 0) {
+        std::cout << std::format("{}info: Input ELF type mapped to ET_SCE_EXEC_ASLR.{}", KINFO, KNRM) << std::endl;
+        p_DeterminedType = ET_SCE_EXEC_ASLR;
         return true;
     }
 
     // Check for shared library
-    if (s_InputElfType == ELFIO::ET_DYN && !s_InterpFound && s_DynamicFound) {
+    if (s_InputElfType == ELFIO::ET_DYN && s_DynamicFound && s_EntryPoint == 0) {
         std::cout << std::format("{}info: Input ELF type mapped to ET_SCE_DYNAMIC.{}", KINFO, KNRM) << std::endl;
         p_DeterminedType = ET_SCE_DYNAMIC;
         return true;
