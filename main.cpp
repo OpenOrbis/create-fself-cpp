@@ -51,6 +51,15 @@ void WriteToBuffer(std::vector<uint8_t>& p_Data, T* p_Value, const std::size_t p
     std::memcpy(p_Data.data() + s_DataSize, p_Value, p_ValueSize);
 }
 
+inline void Align(std::vector<uint8_t>& vec, size_t alignment) {
+    if (alignment == 0 || (alignment & (alignment - 1)) != 0)
+        return; // alignment must be a non-zero power of two
+
+    const size_t remainder = vec.size() % alignment;
+    if (remainder != 0)
+        vec.resize(vec.size() + (alignment - remainder), 0x00);
+}
+
 void PrintHelp() {
     std::cout << "create_fself_cpp by OpenOrbis" << std::endl;
     std::cout << "Developed By: kiwidog (https://github.com/kiwidoggie)" << std::endl;
@@ -75,6 +84,7 @@ int main(int p_ArgCount, char* p_Args[])
     std::string s_OutputFilePath;
     std::string s_LibraryPath;
     std::string s_OverridesPath;
+    std::string s_ProjectName;
 
     // Create a new command line parser
     argh::parser cmdl;
@@ -84,6 +94,7 @@ int main(int p_ArgCount, char* p_Args[])
         "-l", "--library-path",
         "-r", "--overrides-path",
         "-t", "--type",
+        "-p", "--project-name",
         "-h", "--help"
     });
 
@@ -149,7 +160,7 @@ int main(int p_ArgCount, char* p_Args[])
     // Get the executable type
     std::string s_OutputExecutableType;
     ExecutableType s_ExecutableType = ExecutableType::None;
-    if (!(cmdl("-t", "--type") >> s_OutputExecutableType)) {
+    if (!(cmdl({"-t", "--type"}) >> s_OutputExecutableType)) {
         std::cerr << std::format("{}err: format type not specified, must be eboot/prx.{}", KERROR, KNRM);
         return -5;
     }
@@ -165,6 +176,12 @@ int main(int p_ArgCount, char* p_Args[])
     else {
         std::cerr << std::format("{}err: format type ({}) is unrecognized.{}", KERROR, s_OutputExecutableType, KNRM);
         return -6;
+    }
+
+    // Get the optional project name
+    if (!(cmdl({"-p", "--project-name"}) >> s_ProjectName)) {
+        std::cerr << std::format("{}info: no project name specified, defaulting to file name.{}", KINFO, KNRM) << std::endl;
+        s_ProjectName = "OpenOrbisProject"; // TODO: Implement
     }
 
     // Load all of our shared libraries
@@ -416,7 +433,23 @@ int main(int p_ArgCount, char* p_Args[])
     std::vector<uint8_t> s_FinalData;
 
     // Generate a new fingerprint
-    auto s_Fingerprint = GenerateFingerprint();
+    auto s_Fingerprint = std::string("OPENORBIS-HOMEBREW-ROCKS"); // GenerateFingerprint();
+
+    /*
+     *dynlibdata based on elfs
+     * Fingerprint
+     * Align 8
+     * Dynstr
+     * Align 8
+     * DynSym
+     * Align 8
+     * Rela PLT
+     * Align 8
+     * Rela DYN
+     * Align 8
+     * Hash
+     * Dynamic?
+     */
 
     // NOTE: Fingerprint size should be 0x18 (24)
     // In BF4, this is 20 bytes + 4 zero's, then a null terminator
@@ -424,14 +457,7 @@ int main(int p_ArgCount, char* p_Args[])
     // Add the fingerprint to our final dynamic library data
     WriteToBuffer(s_FinalData, s_Fingerprint.data(), s_Fingerprint.size());
 
-    // Remaining 4 bytes
-    s_FinalData.push_back(0);
-    s_FinalData.push_back(0);
-    s_FinalData.push_back(0);
-    s_FinalData.push_back(0);
-
-    // Null terminator
-    s_FinalData.push_back(0);
+    Align(s_FinalData, 8);
 
     // Hold module list data (each module name + .prx)
     std::vector<uint8_t> s_ModuleListData;
@@ -499,6 +525,9 @@ int main(int p_ArgCount, char* p_Args[])
         }
     }
 
+    // A starting zero
+    s_FinalData.push_back(0);
+
     // Add the module list data
     WriteToBuffer(s_FinalData, s_ModuleListData.data(), s_ModuleListData.size());
 
@@ -506,17 +535,48 @@ int main(int p_ArgCount, char* p_Args[])
     auto s_LibraryListStartOffset = s_FinalData.size();
     WriteToBuffer(s_FinalData, s_LibraryListData.data(), s_LibraryListData.size());
 
-    // Add the file name
-    auto s_FileNameStartOffset = s_FinalData.size();
-    std::string s_FileName = s_InputFilePath;
+    // Add the file path
+    auto s_FilePathStartOffset = s_FinalData.size();
+    WriteToBuffer(s_FinalData, s_InputFilePath.data(), s_InputFilePath.size());
+    s_FinalData.push_back(0);
 
-    WriteToBuffer(s_FinalData, s_FileName.data(), s_FileName.size());
+    // Add the project name
+    WriteToBuffer(s_FinalData, s_ProjectName.data(), s_ProjectName.size());
     s_FinalData.push_back(0);
 
 #if defined(DEBUG)
+    std::ofstream("dynlibdata_step1.bin", std::ios::binary).write(reinterpret_cast<const char*>(s_FinalData.data()), static_cast<std::streamsize>(s_FinalData.size()));
     std::ofstream("moduletable.bin", std::ios::binary).write(reinterpret_cast<const char*>(s_ModuleListData.data()), static_cast<std::streamsize>(s_ModuleListData.size()));
     std::ofstream("librarytable.bin", std::ios::binary).write(reinterpret_cast<const char*>(s_LibraryListData.data()), static_cast<std::streamsize>(s_LibraryListData.size()));
 #endif
+
+    /*
+     *  Now we must enter .dynamic entries for all of the SCE stuff
+     *  DT_SCE_HASH = Pointer to SCE_HASH, 0xDF8 in my example
+     *  DT_SCE_STRTAB = starting zero of the moduletable (0x00 libkernel.prx libc.prx) 0x18 in my example
+     *  DT_SCE_STRSZ = Size of the string table, ending at last NID (0x00) | <- points there, 0x318 in my example
+     *  DT_SCE_SYMTAB = Start of symbol table (also STRTAB + STRSZ) | 0x318 in my example
+     *  DT_SCE_HASHSZ = Size of Hash, 0xD8 in my example
+     *  DT_SCE_SYMTABSZ = Size of Symbol table, 0x3F0
+     *  DT_SCE_PLTGOT = 0x8340
+     *  DT_SCE_JMPREL = 0x708
+     *  DT_SCE_PLTRELSZ = 0x238
+     *  DT_SCE_PLTREL = 0x7
+     *  DT_SCE_RELA = 0x9F0
+     *  DT_SCE_RELASZ = 0x408
+     *  DT_SCE_RELENT = 0x18
+     *  DT_SCE_SYMENT = 0x18
+     *  DT_SCE_NEEDED_MODULE  = 0x0001010100000018
+     *  DT_SCE_IMPORT_LIB = 0x0001000100000022
+     *  DT_SCE_IMPORT_LIB_ATTR = 0x0001000000000009
+     *  DT_SCE_FINGERPRINT = 0x0
+     *  DT_SCE_FILENAME = 0x27 (offset in the dynlib section)
+     *  DT_SCE_MODULE_INFO = 0x0000010100000073
+     *  DT_SCE_MODULE_ATTR = 0x0
+     */
+
+    // After the end of dynstr align by 8
+    Align(s_FinalData, 8);
 
     // Get the sections count
     const auto s_InputElfSectionsCount = s_InputElf.sections.size();
@@ -713,7 +773,7 @@ int main(int p_ArgCount, char* p_Args[])
     ELFIO::Elf64_Dyn s_SceFileName = {
         .d_tag = DT_SCE_FILENAME, // DT_SCE_FILENAME
         .d_un ={
-            .d_val = s_FileNameStartOffset
+            .d_val = s_FilePathStartOffset
         }
     };
 
@@ -780,7 +840,7 @@ int main(int p_ArgCount, char* p_Args[])
     // Add the dynlib segment and section
     ELFIO::section* s_DynlibSection = s_InputElf.sections.add(".dynlibdata");
     s_DynlibSection->set_type(ELFIO::SHT_PROGBITS);
-    s_DynlibSection->set_flags(ELFIO::SHF_STRINGS);
+    s_DynlibSection->set_flags(ELFIO::SHF_STRINGS); // This is 0
     s_DynlibSection->set_addr_align(0x10);
 
     s_DynlibSection->set_data(reinterpret_cast<const char *>(s_FinalData.data()), s_FinalData.size());
