@@ -15,6 +15,20 @@ enum {
     DT_SCE_MODULE_ATTR      = 0x61000011,
     DT_SCE_IMPORT_LIB       = 0x61000015,
     DT_SCE_IMPORT_LIB_ATTR  = 0x61000019,
+    DT_SCE_HASH             = 0x61000025,
+    DT_SCE_PLTGOT           = 0x61000027,
+    DT_SCE_JMPREL           = 0x61000029,
+    DT_SCE_PLTREL           = 0x6100002B,
+    DT_SCE_PLTRELSZ         = 0x6100002D,
+    DT_SCE_RELA             = 0x6100002F,
+    DT_SCE_RELASZ           = 0x61000031,
+    DT_SCE_RELAENT          = 0x61000033,
+    DT_SCE_STRTAB           = 0x61000035,
+    DT_SCE_STRSZ            = 0x61000037,
+    DT_SCE_SYMTAB           = 0x61000039,
+    DT_SCE_SYMENT           = 0x6100003B,
+    DT_SCE_HASHSZ           = 0x6100003D,
+    DT_SCE_SYMTABSZ         = 0x6100003F,
 };
 
 // Program header types

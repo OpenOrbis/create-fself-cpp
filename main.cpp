@@ -480,7 +480,7 @@ int main(int p_ArgCount, char* p_Args[])
     std::vector<ELFIO::Elf64_Dyn> s_SceNeededModules;
 
     // Save the start of the module list
-    auto s_ModuleListStartOffset = s_FinalData.size();
+    const auto s_ModuleListStartOffset = s_FinalData.size();
 
     // Iterate each of the modules and create the table
     for (auto& s_ModuleNameWithoutExtension : s_ModuleOrder) {
@@ -753,6 +753,67 @@ int main(int p_ArgCount, char* p_Args[])
 
     // Add the Dynamic Symbols
     WriteToBuffer(s_FinalData, s_SymbolData.data(), s_SymbolData.size());
+
+    // Handle the DT_SCE_* entries
+    ELFIO::Elf64_Dyn s_SceStrTab = {
+        .d_tag = DT_SCE_STRTAB,
+        .d_un.d_val = s_ModuleListStartOffset
+    };
+
+    ELFIO::Elf64_Dyn s_SceSymTab = {
+        .d_tag = DT_SCE_SYMTAB,
+        .d_un.d_val = 0 // TODO: Implement
+    };
+
+    ELFIO::Elf64_Dyn s_SceHashSz = {
+        .d_tag = DT_SCE_HASHSZ,
+        .d_un.d_val = 0 // TODO: Implement
+    };
+
+    ELFIO::Elf64_Dyn s_SceSymTabSz = {
+        .d_tag = DT_SCE_SYMTABSZ,
+        .d_un.d_val = 0 // TODO: Implement
+    };
+
+    ELFIO::Elf64_Dyn s_ScePltGot = {
+        .d_tag = DT_SCE_PLTGOT,
+        .d_un.d_val = 0 // TODO: Implement
+    };
+
+    ELFIO::Elf64_Dyn s_SceJmpRel = {
+        .d_tag = DT_SCE_JMPREL,
+        .d_un.d_val = 0 // TODO: Implement
+    };
+
+    ELFIO::Elf64_Dyn s_ScePltRelSz = {
+        .d_tag = DT_SCE_PLTRELSZ,
+        .d_un.d_val = 0 // TODO: Implement
+    };
+
+    ELFIO::Elf64_Dyn s_ScePltRel = {
+        .d_tag = DT_SCE_PLTREL,
+        .d_un.d_val = 0 // TODO: Implement
+    };
+
+    ELFIO::Elf64_Dyn s_SceRela = {
+        .d_tag = DT_SCE_RELA,
+        .d_un.d_val = 0 // TODO: Implement
+    };
+
+    ELFIO::Elf64_Dyn s_SceRelaSz = {
+        .d_tag = DT_SCE_RELASZ,
+        .d_un.d_val = 0 // TODO: Implement
+    };
+
+    ELFIO::Elf64_Dyn s_SceRelaEnt = {
+        .d_tag = DT_SCE_RELAENT,
+        .d_un.d_val = 0 // TODO: Implement
+    };
+
+    ELFIO::Elf64_Dyn s_SceSymEnt = {
+        .d_tag = DT_SCE_SYMENT,
+        .d_un.d_val = 0 // TODO: Implement
+    };
 
     // Handle DT_SCE_MODULE_INFO
     ELFIO::Elf64_Dyn s_SceModuleInfo = {
