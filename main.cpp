@@ -181,7 +181,7 @@ int main(int p_ArgCount, char* p_Args[])
     // Get the optional project name
     if (!(cmdl({"-p", "--project-name"}) >> s_ProjectName)) {
         std::cerr << std::format("{}info: no project name specified, defaulting to file name.{}", KINFO, KNRM) << std::endl;
-        s_ProjectName = "OpenOrbisProject"; // TODO: Implement
+        s_ProjectName = std::filesystem::path(s_InputFilePath).stem().string(); // file name default
     }
 
     // Load all of our shared libraries
@@ -581,8 +581,6 @@ int main(int p_ArgCount, char* p_Args[])
     // Get the sections count
     const auto s_InputElfSectionsCount = s_InputElf.sections.size();
 
-    // TODO: Handle symbol table after the NIDs
-
     std::vector<uint8_t> s_SymbolData;
 
     // Add the no type entry
@@ -635,6 +633,11 @@ int main(int p_ArgCount, char* p_Args[])
     std::ofstream("symboldata.bin", std::ios::binary).write(reinterpret_cast<const char*>(s_SymbolData.data()), static_cast<std::streamsize>(s_SymbolData.size()));
 #endif
 
+    // For symtab, we need the name offsets that we can get from the NIDs, we can calulate the offset by using this as base
+    uint32_t s_BaseStrTabOffset = static_cast<uint32_t>(
+        s_FinalData.size() - s_ModuleListStartOffset
+    );
+
     // Iterate each of the symbol mappings and handle overrides
     for (const auto& s_Mapping : s_SortedLibraryMappings) {
 
@@ -676,9 +679,26 @@ int main(int p_ArgCount, char* p_Args[])
         // Create the final chain
         auto s_FinalOutput = std::format("{}#{}#{}", s_ImportId, s_LibraryIndexEncoded, s_ModuleIndexEncoded);
 
+        // Record the offset of this import id in our string table for use in the symbol table
+        uint32_t s_ImportIdOffset = s_BaseStrTabOffset + static_cast<uint32_t>(s_ImportIdData.size());
+
         // Add to our import id table, with null terminator
         WriteToBuffer(s_ImportIdData, s_FinalOutput.data(), s_FinalOutput.size());
         s_ImportIdData.push_back(0);
+
+        // Create the symbol table entry 
+        ELFIO::Elf64_Sym s_SymbolInfo =
+        {
+            .st_name = s_ImportIdOffset,
+            .st_info = ELFIO::STB_GLOBAL << 4 | ELFIO::STT_FUNC,  // upper 4 bits are bind, lower 4 bits are type. We need these functions from other libs
+            .st_other = 0, // Should check these 0s
+            .st_shndx = 0,
+            .st_value = 0,
+            .st_size = 0,
+        
+        };
+
+        WriteToBuffer(s_SymbolData, &s_SymbolInfo, sizeof(s_SymbolInfo));
 
         // The upper 32-bits should contain the module index multiplied by 0x10000 with 0x1 added.
         // The lower 32-bits should contain the offset of the module string in the string table that corresponds to the library.
@@ -751,68 +771,145 @@ int main(int p_ArgCount, char* p_Args[])
     // Add our nid table
     WriteToBuffer(s_FinalData, s_ImportIdData.data(), s_ImportIdData.size());
 
+    Align(s_FinalData, 8);
+
+    const auto s_SymbolTableOffset = s_FinalData.size(); // offset for the DT_SCE_SYMTAB entry
+
     // Add the Dynamic Symbols
     WriteToBuffer(s_FinalData, s_SymbolData.data(), s_SymbolData.size());
+
+    // For hash, gonna use the same hack as older version (single bucket), could improve later 
+    /**
+     * The hash table structure is as follows:
+     * - Number of buckets n_bucket
+     * - Number of chains n_chain
+     * - Bucket array (of size n_bucket)
+     * - Chain array (of size n_chain)
+     */
+    
+    std::vector<uint8_t> s_HashData;
+    uint32_t s_BucketCount = 1;
+    uint32_t s_ChainLength = static_cast<uint32_t>(s_SymbolData.size() / sizeof(ELFIO::Elf64_Sym)); 
+
+    WriteToBuffer(s_HashData, &s_BucketCount, sizeof(s_BucketCount));
+    WriteToBuffer(s_HashData, &s_ChainLength, sizeof(s_ChainLength)); 
+
+    uint32_t s_bucketValue = 1; // All symbols go in the same bucket
+    WriteToBuffer(s_HashData, &s_bucketValue, sizeof(s_bucketValue));
+
+    if (s_ChainLength > 0) {
+        uint32_t chainValue = 0;
+        WriteToBuffer(s_HashData, &chainValue, sizeof(chainValue)); // chain[0] is UNDEF  
+
+        for (uint32_t i = 1; i < s_ChainLength; i++) {
+            uint32_t s_ChainValue = (i < s_ChainLength) ? (i + 1) : 0; // Last symbol points to 0
+            WriteToBuffer(s_HashData, &s_ChainValue, sizeof(s_ChainValue));
+        }
+    }
+    
+    const auto s_HashOffset = s_FinalData.size(); // offset for the DT_SCE_HASH entry
+    
+    WriteToBuffer(s_FinalData, s_HashData.data(), s_HashData.size());
+
+    Align(s_FinalData, 8);
 
     // Handle the DT_SCE_* entries
     ELFIO::Elf64_Dyn s_SceStrTab = {
         .d_tag = DT_SCE_STRTAB,
-        .d_un.d_val = s_ModuleListStartOffset
+        .d_un = {
+            .d_val = s_ModuleListStartOffset
+        }
     };
 
     ELFIO::Elf64_Dyn s_SceSymTab = {
         .d_tag = DT_SCE_SYMTAB,
-        .d_un.d_val = 0 // TODO: Implement
+        .d_un = {
+            .d_val = s_SymbolTableOffset
+        }
+    };
+
+    ELFIO::Elf64_Dyn s_SceStrSz = {
+        .d_tag = DT_SCE_STRSZ,
+        .d_un = {
+            .d_val = s_BaseStrTabOffset + s_ImportIdData.size() // This is the size from the start of the string table to the end of the NIDs
+        }
+    };
+
+    ELFIO::Elf64_Dyn s_SceHash = {
+        .d_tag = DT_SCE_HASH,
+        .d_un = {
+            .d_val = s_HashOffset
+        }
     };
 
     ELFIO::Elf64_Dyn s_SceHashSz = {
         .d_tag = DT_SCE_HASHSZ,
-        .d_un.d_val = 0 // TODO: Implement
+        .d_un = {
+            .d_val = s_HashData.size()
+        }
     };
 
     ELFIO::Elf64_Dyn s_SceSymTabSz = {
         .d_tag = DT_SCE_SYMTABSZ,
-        .d_un.d_val = 0 // TODO: Implement
+        .d_un = {
+            .d_val = s_SymbolData.size()
+        }
     };
 
     ELFIO::Elf64_Dyn s_ScePltGot = {
         .d_tag = DT_SCE_PLTGOT,
-        .d_un.d_val = 0 // TODO: Implement
+        .d_un = {
+            .d_val = 0 // TODO: Implement
+        }
     };
 
     ELFIO::Elf64_Dyn s_SceJmpRel = {
         .d_tag = DT_SCE_JMPREL,
-        .d_un.d_val = 0 // TODO: Implement
+        .d_un = {
+            .d_val = 0 // TODO: Implement
+        }
     };
 
     ELFIO::Elf64_Dyn s_ScePltRelSz = {
         .d_tag = DT_SCE_PLTRELSZ,
-        .d_un.d_val = 0 // TODO: Implement
+        .d_un = {
+            .d_val = 0 // TODO: Implement
+        }
     };
 
     ELFIO::Elf64_Dyn s_ScePltRel = {
         .d_tag = DT_SCE_PLTREL,
-        .d_un.d_val = 0 // TODO: Implement
+        .d_un = {
+            .d_val = 0 // TODO: Implement
+        }
     };
 
     ELFIO::Elf64_Dyn s_SceRela = {
         .d_tag = DT_SCE_RELA,
-        .d_un.d_val = 0 // TODO: Implement
+        .d_un = {
+            .d_val = 0 // TODO: Implement
+        }
     };
 
     ELFIO::Elf64_Dyn s_SceRelaSz = {
         .d_tag = DT_SCE_RELASZ,
-        .d_un.d_val = 0 // TODO: Implement
+        .d_un = {
+            .d_val = 0 // TODO: Implement
+        }
     };
 
     ELFIO::Elf64_Dyn s_SceRelaEnt = {
         .d_tag = DT_SCE_RELAENT,
-        .d_un.d_val = 0 // TODO: Implement
+        .d_un = {
+            .d_val = 0 // TODO: Implement
+        }
     };
 
     ELFIO::Elf64_Dyn s_SceSymEnt = {
         .d_tag = DT_SCE_SYMENT,
-        .d_un.d_val = 0 // TODO: Implement
+        .d_un = {
+            .d_val = sizeof(ELFIO::Elf64_Sym) // It is 0x18, but this looks cleaner imo
+        }
     };
 
     // Handle DT_SCE_MODULE_INFO
@@ -877,6 +974,20 @@ int main(int p_ArgCount, char* p_Args[])
         for (auto& s_SceImportEntry : s_SceImportEntries) {
             s_Dynamic.insert_entry(0, s_SceImportEntry.d_tag, s_SceImportEntry.d_un.d_val);
         }
+
+        // Manually add the SCE strtab, symtab, hash, and their sizes
+        s_Dynamic.insert_entry(0, s_SceStrSz.d_tag, s_SceStrSz.d_un.d_val);
+        s_Dynamic.insert_entry(0, s_SceSymTab.d_tag, s_SceSymTab.d_un.d_val);
+        s_Dynamic.insert_entry(0, s_SceSymTabSz.d_tag, s_SceSymTabSz.d_un.d_val);
+        s_Dynamic.insert_entry(0, s_SceSymEnt.d_tag, s_SceSymEnt.d_un.d_val);
+        s_Dynamic.insert_entry(0, s_SceHash.d_tag, s_SceHash.d_un.d_val);
+        s_Dynamic.insert_entry(0, s_SceHashSz.d_tag, s_SceHashSz.d_un.d_val);
+
+        // Readoelf, which I used for my testing, as soon as it sees strsz, assumed strtab was already filled, but 
+        // insert_entry seems to insert in front, leading to printing Name of symbol (NID)
+        // from the starting byte of the elf, so just had elf magic header, maybe we should make readoelf more robust? 
+        // For now inserting at last to be first.
+        s_Dynamic.insert_entry(0, s_SceStrTab.d_tag, s_SceStrTab.d_un.d_val);
 
         // We need to update the DT_FLAGS if we are building a prx
         if (s_ExecutableType == ExecutableType::Prx) {
