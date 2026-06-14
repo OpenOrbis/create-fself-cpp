@@ -484,7 +484,7 @@ int main(int p_ArgCount, char* p_Args[])
 
     // Iterate each of the modules and create the table
     for (auto& s_ModuleNameWithoutExtension : s_ModuleOrder) {
-        auto s_ModuleNameWithExtension = s_ModuleNameWithoutExtension + ".prx";
+        auto s_ModuleNameWithExtension = s_ModuleNameWithoutExtension ; // is prx necessary ?
 
         // Track this for later for our DT_SCE_IMPORT_LIB
         s_ModuleListOffsets.insert_or_assign(s_ModuleNameWithoutExtension, s_ModuleListData.size());
@@ -606,6 +606,9 @@ int main(int p_ArgCount, char* p_Args[])
     };
     WriteToBuffer(s_SymbolData, &s_SectionEntrySym, sizeof(s_SectionEntrySym));
 
+    std::map<std::string, ELFIO::Elf_Xword> s_ImportNametoIndexMap; // NID, Index in symbol table (starting at 2)
+    ELFIO::Elf_Xword s_CurrentSymbolIndex = 2; // Start at 2 because of the two entries we just added
+
     // Add external symbol entries
     for (auto s_InputSectionIndex = 0; s_InputSectionIndex < s_InputElfSectionsCount; s_InputSectionIndex++) {
         ELFIO::section* s_InputSection = s_InputElf.sections[s_InputSectionIndex];
@@ -700,6 +703,9 @@ int main(int p_ArgCount, char* p_Args[])
 
         WriteToBuffer(s_SymbolData, &s_SymbolInfo, sizeof(s_SymbolInfo));
 
+        s_ImportNametoIndexMap.insert_or_assign(s_ImportIdName, s_CurrentSymbolIndex);
+        s_CurrentSymbolIndex++;
+
         // The upper 32-bits should contain the module index multiplied by 0x10000 with 0x1 added.
         // The lower 32-bits should contain the offset of the module string in the string table that corresponds to the library.
         if (!s_ModuleListOffsets.contains(s_ModuleName))
@@ -714,7 +720,7 @@ int main(int p_ArgCount, char* p_Args[])
 
         SceModuleInfo s_ModuleInfo =
         {
-            .NameOffset = static_cast<uint32_t>(s_ModuleListStartOffset + s_ModuleNameOffset),
+            .NameOffset = static_cast<uint32_t>(s_ModuleNameOffset+1), // from readoelf 
             .VersionMinor = 1,
             .VersionMajor = 1,
             .Id = static_cast<uint16_t>(s_ModuleIndex + 1)
@@ -736,7 +742,7 @@ int main(int p_ArgCount, char* p_Args[])
         // Create a new library info (which will fit inside d_ptr)
         SceLibraryInfo s_LibraryInfo =
         {
-            .NameOffset = static_cast<uint32_t>(s_LibraryNameOffset),
+            .NameOffset = static_cast<uint32_t>(s_ModuleListStartOffset + s_LibraryNameOffset),
             .Version = 1,
             .Id = static_cast<uint16_t>(s_LibraryIndex + 1)
         };
@@ -764,9 +770,133 @@ int main(int p_ArgCount, char* p_Args[])
             }
         };
 
-        s_SceImportEntries.push_back(s_SceImportLib);
-        s_SceImportEntries.push_back(s_SceImportLibAttr);
+        // I don't think we should be duplicating?
+        if (std::ranges::find_if(s_SceImportEntries, [&](const ELFIO::Elf64_Dyn p_Dyn) {
+            return p_Dyn.d_tag == s_SceImportLib.d_tag && p_Dyn.d_un.d_val == s_SceImportLib.d_un.d_val;
+        }) == s_SceImportEntries.end()) {
+            s_SceImportEntries.push_back(s_SceImportLib);
+            s_SceImportEntries.push_back(s_SceImportLibAttr);
+        }
     }
+
+    // relocation map (the older one needs to be updated to the new indices)
+    std::map<ELFIO::Elf_Xword, ELFIO::Elf_Xword> s_OriginalToNewRelocationOffsetMap;
+
+    ELFIO::section* s_InputSymSection = s_InputElfInfo.GetSectionByName(".dynsym");
+
+    if (s_InputSymSection != nullptr){
+        ELFIO::symbol_section_accessor s_Symbols(s_InputElf, s_InputSymSection);
+        
+        for (ELFIO::Elf_Xword old_index = 0; old_index < s_Symbols.get_symbols_num(); old_index++) {
+            std::string s_SymName;
+            ELFIO::Elf64_Addr s_SymValue;
+            ELFIO::Elf_Xword s_SymSize;
+            unsigned char s_SymBind, s_SymType, s_SymOther;
+            ELFIO::Elf_Half s_SymShndx;
+
+            if (!s_Symbols.get_symbol(old_index, s_SymName, s_SymValue, s_SymSize, s_SymBind, s_SymType, s_SymShndx, s_SymOther))
+                continue;
+
+            if (s_SymType == ELFIO::STT_SECTION){
+                s_OriginalToNewRelocationOffsetMap.insert_or_assign(old_index, 1); // Point to the section symbol
+                continue;
+            }
+
+            // Check to see if this symbol is in our name to index map
+            if (!s_ImportNametoIndexMap.contains(s_SymName)){
+                std::cout << std::format("{}warn: symbol '{}' is not in index map, pointing it to null symbol.{}", KWARN, s_SymName, KNRM) << std::endl;
+                s_OriginalToNewRelocationOffsetMap.insert_or_assign(old_index, 0); // Point to the null symbol
+                continue;
+            }
+
+            s_OriginalToNewRelocationOffsetMap.insert_or_assign(old_index, s_ImportNametoIndexMap[s_SymName]);
+        }
+    }
+
+    // Making rela.plt first
+
+    std::vector<uint8_t> s_RelaPltData;
+
+    ELFIO::section* s_InputRelaPltSection = s_InputElfInfo.GetSectionByName(".rela.plt"); // original rela.plt section
+
+    if (s_InputRelaPltSection != nullptr){
+        ELFIO::relocation_section_accessor s_RelaPlt(s_InputElf, s_InputRelaPltSection);
+
+        for (ELFIO::Elf_Xword s_index = 0; s_index < s_RelaPlt.get_entries_num(); s_index++) {
+            /**
+             * Elf_Xword   index,
+             * Elf64_Addr& offset,
+             * Elf_Word&   symbol,
+             * unsigned&   type,
+             * Elf_Sxword& addend
+             */
+            ELFIO::Elf64_Addr s_offset;
+            ELFIO::Elf_Word s_symbol;
+            unsigned s_type;
+            ELFIO::Elf_Sxword s_addend;
+            s_RelaPlt.get_entry(s_index, s_offset, s_symbol, s_type, s_addend);
+            
+            if (s_symbol != 0){
+                if (!s_OriginalToNewRelocationOffsetMap.contains(s_symbol)){
+                    // std::cerr << std::format("{}err: symbol index '{}' from rela.plt is not in relocation map.{}", KERROR, s_symbol, KNRM) << std::endl;
+                    std::cout << std::format("{}warn: symbol index '{}' from rela.plt is not in relocation map, pointing it to null symbol.{}", KWARN, s_symbol, KNRM) << std::endl;
+                    s_OriginalToNewRelocationOffsetMap.insert_or_assign(s_symbol, 0);
+                } 
+                else{
+                    std::cout << std::format("{}info: symbol index '{}' from rela.plt is in relocation map.{} and will be updated to {}", KINFO, s_symbol, KNRM, s_OriginalToNewRelocationOffsetMap[s_symbol]) << std::endl;
+                }
+                s_symbol = s_OriginalToNewRelocationOffsetMap[s_symbol];
+
+            }
+
+            ELFIO::Elf64_Rela s_RelaEntry = {
+                .r_offset = s_offset,
+                .r_info = (static_cast<ELFIO::Elf_Xword>(s_symbol) << 32) | static_cast<ELFIO::Elf_Xword>(s_type),
+                .r_addend = s_addend
+            };
+
+            WriteToBuffer(s_RelaPltData, &s_RelaEntry, sizeof(s_RelaEntry));
+        }
+    }
+
+    // Now we should be able to make rela.dyn
+
+    std::vector<uint8_t> s_RelaDynData;
+
+    ELFIO::section* s_InputRelaDynSection = s_InputElfInfo.GetSectionByName(".rela.dyn"); // original rela.dyn section
+
+    if (s_InputRelaDynSection != nullptr){
+        ELFIO::relocation_section_accessor s_RelaDyn(s_InputElf, s_InputRelaDynSection);
+
+        for (ELFIO::Elf_Xword s_index = 0; s_index < s_RelaDyn.get_entries_num(); s_index++) {
+            ELFIO::Elf64_Addr s_offset;
+            ELFIO::Elf_Word s_symbol;
+            unsigned s_type;
+            ELFIO::Elf_Sxword s_addend;
+            s_RelaDyn.get_entry(s_index, s_offset, s_symbol, s_type, s_addend);
+            
+            if (s_symbol != 0){
+                if (!s_OriginalToNewRelocationOffsetMap.contains(s_symbol)){
+                    std::cout << std::format("{}warn: symbol index '{}' from rela.dyn is not in relocation map, pointing it to null symbol.{}", KWARN, s_symbol, KNRM) << std::endl;
+                    s_OriginalToNewRelocationOffsetMap.insert_or_assign(s_symbol, 0);
+                }
+                else {
+                    std::cout << std::format("{}info: symbol index '{}' from rela.dyn is in relocation map.{} and will be updated to {}", KINFO, s_symbol, KNRM, s_OriginalToNewRelocationOffsetMap[s_symbol]) << std::endl;
+                }
+
+                s_symbol = s_OriginalToNewRelocationOffsetMap[s_symbol]; 
+            }
+
+            ELFIO::Elf64_Rela s_RelaEntry = {
+                .r_offset = s_offset,
+                .r_info = (static_cast<ELFIO::Elf_Xword>(s_symbol) << 32) | static_cast<ELFIO::Elf_Xword>(s_type),
+                .r_addend = s_addend
+            };
+
+            WriteToBuffer(s_RelaDynData, &s_RelaEntry, sizeof(s_RelaEntry));
+        }
+    }
+
 
     // Add our nid table
     WriteToBuffer(s_FinalData, s_ImportIdData.data(), s_ImportIdData.size());
@@ -777,6 +907,21 @@ int main(int p_ArgCount, char* p_Args[])
 
     // Add the Dynamic Symbols
     WriteToBuffer(s_FinalData, s_SymbolData.data(), s_SymbolData.size());
+
+    Align(s_FinalData, 8);
+
+    const auto s_RelaPltOffset = s_FinalData.size(); // offset for the DT_SCE_JMPREL entry
+
+    WriteToBuffer(s_FinalData, s_RelaPltData.data(), s_RelaPltData.size());
+
+    Align(s_FinalData, 8);
+
+    const auto s_RelaDynOffset = s_FinalData.size(); // offset for the DT_SCE_RELA entry
+
+    // Add the rela.dyn data
+    WriteToBuffer(s_FinalData, s_RelaDynData.data(), s_RelaDynData.size());
+
+
 
     // For hash, gonna use the same hack as older version (single bucket), could improve later 
     /**
@@ -866,42 +1011,42 @@ int main(int p_ArgCount, char* p_Args[])
     ELFIO::Elf64_Dyn s_SceJmpRel = {
         .d_tag = DT_SCE_JMPREL,
         .d_un = {
-            .d_val = 0 // TODO: Implement
+            .d_val = s_RelaPltOffset
         }
     };
 
     ELFIO::Elf64_Dyn s_ScePltRelSz = {
         .d_tag = DT_SCE_PLTRELSZ,
         .d_un = {
-            .d_val = 0 // TODO: Implement
+            .d_val = s_RelaPltData.size()
         }
     };
 
     ELFIO::Elf64_Dyn s_ScePltRel = {
         .d_tag = DT_SCE_PLTREL,
         .d_un = {
-            .d_val = 0 // TODO: Implement
+            .d_val = ELFIO::DT_RELA
         }
     };
 
     ELFIO::Elf64_Dyn s_SceRela = {
         .d_tag = DT_SCE_RELA,
         .d_un = {
-            .d_val = 0 // TODO: Implement
+            .d_val = s_RelaDynOffset
         }
     };
 
     ELFIO::Elf64_Dyn s_SceRelaSz = {
         .d_tag = DT_SCE_RELASZ,
         .d_un = {
-            .d_val = 0 // TODO: Implement
+            .d_val = s_RelaDynData.size()
         }
     };
 
     ELFIO::Elf64_Dyn s_SceRelaEnt = {
         .d_tag = DT_SCE_RELAENT,
         .d_un = {
-            .d_val = 0 // TODO: Implement
+            .d_val = sizeof(ELFIO::Elf64_Rela) // It is 0x18
         }
     };
 
@@ -975,6 +1120,11 @@ int main(int p_ArgCount, char* p_Args[])
             s_Dynamic.insert_entry(0, s_SceImportEntry.d_tag, s_SceImportEntry.d_un.d_val);
         }
 
+        // Add the sce needed modules to the ELF
+        for (auto& s_SceNeededModule : s_SceNeededModules) {
+            s_Dynamic.insert_entry(0, s_SceNeededModule.d_tag, s_SceNeededModule.d_un.d_val);
+        }
+
         // Manually add the SCE strtab, symtab, hash, and their sizes
         s_Dynamic.insert_entry(0, s_SceStrSz.d_tag, s_SceStrSz.d_un.d_val);
         s_Dynamic.insert_entry(0, s_SceSymTab.d_tag, s_SceSymTab.d_un.d_val);
@@ -982,6 +1132,13 @@ int main(int p_ArgCount, char* p_Args[])
         s_Dynamic.insert_entry(0, s_SceSymEnt.d_tag, s_SceSymEnt.d_un.d_val);
         s_Dynamic.insert_entry(0, s_SceHash.d_tag, s_SceHash.d_un.d_val);
         s_Dynamic.insert_entry(0, s_SceHashSz.d_tag, s_SceHashSz.d_un.d_val);
+
+        s_Dynamic.insert_entry(0, s_SceJmpRel.d_tag, s_SceJmpRel.d_un.d_val);
+        s_Dynamic.insert_entry(0, s_ScePltRel.d_tag, s_ScePltRel.d_un.d_val);
+        s_Dynamic.insert_entry(0, s_ScePltRelSz.d_tag, s_ScePltRelSz.d_un.d_val);
+        s_Dynamic.insert_entry(0, s_SceRela.d_tag, s_SceRela.d_un.d_val);
+        s_Dynamic.insert_entry(0, s_SceRelaSz.d_tag, s_SceRelaSz.d_un.d_val);
+        s_Dynamic.insert_entry(0, s_SceRelaEnt.d_tag, s_SceRelaEnt.d_un.d_val);
 
         // Readoelf, which I used for my testing, as soon as it sees strsz, assumed strtab was already filled, but 
         // insert_entry seems to insert in front, leading to printing Name of symbol (NID)

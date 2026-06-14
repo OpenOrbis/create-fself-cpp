@@ -154,3 +154,23 @@ std::string ElfInfo::GetStubByName(const std::string &p_Prefix) const {
     // No sections were found, return empty
     return "";
 }
+
+ELFIO::section* ElfInfo::GetSectionByName(const std::string &p_Name) const {
+    // Get the section count
+    const auto s_SectionCount = m_ElfFile.sections.size();
+
+    // Iterate each section
+    for (auto i = 0; i < s_SectionCount; ++i) {
+        ELFIO::section* s_Section = m_ElfFile.sections[i];
+
+        // Get the section name
+        const auto s_SectionName = s_Section->get_name();
+
+        // Check if the section name matches our name
+        if (s_SectionName == p_Name)
+            return s_Section;
+    }
+
+    // No sections were found, return nullptr
+    return nullptr;
+}

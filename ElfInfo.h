@@ -36,6 +36,7 @@ public:
     [[nodiscard]] std::vector<std::string> GetObjects() const;
     [[nodiscard]] ELFIO::elfio& GetElfFile();
     [[nodiscard]] bool ValidateELF() const;
+    [[nodiscard]] ELFIO::section* GetSectionByName(const std::string& p_Name) const;
 
 protected:
     [[nodiscard]] std::vector<std::string> GetSymbolNamesByType(unsigned char p_Type) const;
