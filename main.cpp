@@ -1132,18 +1132,12 @@ int main(int p_ArgCount, char* p_Args[])
         s_Dynamic.insert_entry(0, s_SceSymEnt.d_tag, s_SceSymEnt.d_un.d_val);
         s_Dynamic.insert_entry(0, s_SceHash.d_tag, s_SceHash.d_un.d_val);
         s_Dynamic.insert_entry(0, s_SceHashSz.d_tag, s_SceHashSz.d_un.d_val);
-
         s_Dynamic.insert_entry(0, s_SceJmpRel.d_tag, s_SceJmpRel.d_un.d_val);
         s_Dynamic.insert_entry(0, s_ScePltRel.d_tag, s_ScePltRel.d_un.d_val);
         s_Dynamic.insert_entry(0, s_ScePltRelSz.d_tag, s_ScePltRelSz.d_un.d_val);
         s_Dynamic.insert_entry(0, s_SceRela.d_tag, s_SceRela.d_un.d_val);
         s_Dynamic.insert_entry(0, s_SceRelaSz.d_tag, s_SceRelaSz.d_un.d_val);
         s_Dynamic.insert_entry(0, s_SceRelaEnt.d_tag, s_SceRelaEnt.d_un.d_val);
-
-        // Readoelf, which I used for my testing, as soon as it sees strsz, assumed strtab was already filled, but 
-        // insert_entry seems to insert in front, leading to printing Name of symbol (NID)
-        // from the starting byte of the elf, so just had elf magic header, maybe we should make readoelf more robust? 
-        // For now inserting at last to be first.
         s_Dynamic.insert_entry(0, s_SceStrTab.d_tag, s_SceStrTab.d_un.d_val);
 
         // We need to update the DT_FLAGS if we are building a prx
