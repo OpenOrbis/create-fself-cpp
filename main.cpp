@@ -5,6 +5,7 @@
 #include <random>
 #include <openssl/sha.h>
 #include <argh/argh.h>
+#include <LIEF/LIEF.hpp>
 
 #include "ElfInfo.h"
 #include "ModuleLibraryMapping.h"

@@ -1,5 +1,9 @@
-cmake_minimum_required(VERSION 3.5)
+cmake_minimum_required(VERSION 3.10)
+
 project(create_fself_cpp)
+
+include(ExternalProject)
+include(FetchContent)
 
 set(CMAKE_CXX_STANDARD 26)
 
@@ -13,7 +17,16 @@ add_compile_definitions($<$<CONFIG:Debug>:DEBUG=1>)
 #set(OPENSSL_USE_STATIC_LIBS TRUE)
 find_package(OpenSSL REQUIRED)
 
+set(LIEF_EXAMPLES OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(
+        LIEF
+        GIT_REPOSITORY https://github.com/lief-project/LIEF.git
+        GIT_TAG 0.17.6
+        SOURCE_DIR ${PROJECT_SOURCE_DIR}/deps/LIEF
+)
+FetchContent_MakeAvailable(LIEF)
+
 add_executable(create_fself_cpp main.cpp
         ElfInfo.cpp)
 
-target_link_libraries(create_fself_cpp OpenSSL::Crypto)
+target_link_libraries(create_fself_cpp OpenSSL::Crypto LIEF::LIEF)

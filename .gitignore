@@ -4,3 +4,5 @@
 *.bin
 *.oelf
 
+/deps/LIEF/
+
