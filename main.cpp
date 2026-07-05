@@ -5,11 +5,14 @@
 #include <random>
 #include <openssl/sha.h>
 #include <argh/argh.h>
-#include <LIEF/LIEF.hpp>
+#include <LIEF/LIEF.hpp> // #include <LIEF/LIEF.hpp> // https://lief.re/doc/latest/formats/elf/index.html
+
 
 #include "ElfInfo.h"
 #include "ModuleLibraryMapping.h"
 #include "SceHeaders.h"
+#include "Config.h"
+#include "Utils.h"
 
 
 #define KNRM  "\x1B[0m"
@@ -27,40 +30,116 @@
 #define KWARN KYEL
 #define KERROR KRED
 
-typedef enum _ExecutableType : uint8_t {
-    None = 0,
-    Eboot,
-    Prx,
-    COUNT
-} ExecutableType;
+void PrintHelp();
+bool ParseConfig(const argh::parser &p_ArgParser, Config& p_Config);
 
 std::map<std::string, std::string> g_FunctionModuleMap;
 std::map<std::string, std::vector<std::string>> g_ModuleLibraryMap;
 bool g_Verbose = false;
 
 std::vector<std::shared_ptr<ElfInfo>> LoadLibraries(const std::filesystem::path& p_Path);
-std::string GenerateFingerprint();
-char EncodeIndex(uint32_t p_Index);
-std::string EncodeName(std::string p_Name);
-std::string base64_encode(std::span<const uint8_t> in);
-bool GetSceElfType(const ELFIO::elfio& p_Elf, ELFIO::Elf_Half& p_DeterminedType);
 
-template <typename T>
-void WriteToBuffer(std::vector<uint8_t>& p_Data, T* p_Value, const std::size_t p_ValueSize = sizeof(*p_Value)) {
-    const auto s_DataSize = p_Data.size();
-    p_Data.resize(s_DataSize + p_ValueSize);
-    std::memcpy(p_Data.data() + s_DataSize, p_Value, p_ValueSize);
+bool ParseConfig(const argh::parser &p_ArgParser, Config& p_Config) {
+    // Hold our arguments
+    std::string s_InputFilePath;
+    std::string s_OutputFilePath;
+    std::string s_LibraryPath;
+    std::string s_OverridesPath;
+    std::string s_ProjectName;
+
+    // Check to see if no arguments were passed
+    if (p_ArgParser.params().empty()) {
+        PrintHelp();
+        return false;
+    }
+
+    // Check for help
+    if (p_ArgParser[{"-h", "--help"}]) {
+        PrintHelp();
+        return false;
+    }
+
+    // Check for verbosity flag
+    if (p_ArgParser[{"-v", "--verbose"}])
+        g_Verbose = true;
+
+    // Get the input file path
+    if (!(p_ArgParser({"-i", "--input"}) >> s_InputFilePath)) {
+        std::cerr << std::format("{}err: input file path is required with -i or --input.{}", KERROR, KNRM) << std::endl;
+        return false;
+    } else {
+        // Validate that the input file exists
+        if (!std::filesystem::exists(s_InputFilePath)) {
+            std::cerr << std::format("{}err: input file ({}) does not exist.{}", KERROR, s_InputFilePath, KNRM) << std::endl;
+            return false;
+        }
+    }
+
+    // Get the output file path
+    if (!(p_ArgParser({"-o", "--output"}) >> s_OutputFilePath)) {
+        std::cerr << std::format("{}err: output file path is required with -o or --output.{}", KERROR, KNRM) << std::endl;
+        return false;
+    }
+
+    // Get the library path
+    if (!(p_ArgParser({"-l", "--library-path"}) >> s_LibraryPath)) {
+        std::cout << std::format("{}warn: no library path is found, are you sure this is intended behavior?{}", KWARN, KNRM) << std::endl;
+    } else {
+        // Validate that the library path exists
+        if (!std::filesystem::is_directory(s_LibraryPath)) {
+            std::cerr << std::format("{}err: library path ({}) does not exist.{}", KERROR, s_LibraryPath, KNRM) << std::endl;
+            return false;
+        }
+    }
+
+    // Get the overrides path
+    if (!(p_ArgParser({"-r", "--overrides-path"}) >> s_OverridesPath)) {
+        if (g_Verbose)
+            std::cout << std::format("{}info: no overrides file provided.{}", KINFO, KNRM) << std::endl;
+    } else {
+        // Validate that the overrides file exists
+        if (!std::filesystem::exists(s_OverridesPath)) {
+            std::cerr << std::format("{}err: overrides file ({}) does not exist.{}", KERROR, s_OverridesPath, KNRM) << std::endl;
+            return false;
+        }
+    }
+
+    // Get the executable type
+    std::string s_OutputExecutableType;
+    Config::ExecutableType s_ExecutableType = Config::ExecutableType::None;
+    if (!(p_ArgParser({"-t", "--type"}) >> s_OutputExecutableType)) {
+        std::cerr << std::format("{}err: format type not specified, must be eboot/prx.{}", KERROR, KNRM);
+        return false;
+    }
+
+    // Conver to lowercase
+    std::ranges::transform(s_OutputExecutableType, s_OutputExecutableType.begin(), ::tolower);
+
+    // Check if we have a prx or eboot and set the value accordingly, this will be required later on
+    if (s_OutputExecutableType == "prx")
+        s_ExecutableType = Config::ExecutableType::Prx;
+    else if (s_OutputExecutableType == "eboot")
+        s_ExecutableType = Config::ExecutableType::Eboot;
+    else {
+        std::cerr << std::format("{}err: format type ({}) is unrecognized.{}", KERROR, s_OutputExecutableType, KNRM);
+        return false;
+    }
+
+    // Get the optional project name
+    if (!(p_ArgParser({"-p", "--project-name"}) >> s_ProjectName)) {
+        std::cerr << std::format("{}info: no project name specified, defaulting to file name.{}", KINFO, KNRM) << std::endl;
+        s_ProjectName = "OpenOrbisProject"; // TODO: Implement
+    }
+
+    p_Config.InputFilePath = s_InputFilePath;
+    p_Config.InputLibraryPath = s_LibraryPath;
+    p_Config.OutputFilePath = s_OutputFilePath;
+    p_Config.OverridesFilePath = s_OverridesPath;
+    p_Config.ProjectName = s_ProjectName;
+    p_Config.Type = s_ExecutableType;
+
+    return true;
 }
-
-inline void Align(std::vector<uint8_t>& vec, size_t alignment) {
-    if (alignment == 0 || (alignment & (alignment - 1)) != 0)
-        return; // alignment must be a non-zero power of two
-
-    const size_t remainder = vec.size() % alignment;
-    if (remainder != 0)
-        vec.resize(vec.size() + (alignment - remainder), 0x00);
-}
-
 void PrintHelp() {
     std::cout << "create_fself_cpp by OpenOrbis" << std::endl;
     std::cout << "Developed By: kiwidog (https://github.com/kiwidoggie)" << std::endl;
@@ -80,13 +159,6 @@ void PrintHelp() {
 // TIP To <b>Run</b> code, press <shortcut actionId="Run"/> or click the <icon src="AllIcons.Actions.Execute"/> icon in the gutter.
 int main(int p_ArgCount, char* p_Args[])
 {
-    // Hold our arguments
-    std::string s_InputFilePath;
-    std::string s_OutputFilePath;
-    std::string s_LibraryPath;
-    std::string s_OverridesPath;
-    std::string s_ProjectName;
-
     // Create a new command line parser
     argh::parser cmdl;
     cmdl.add_params({
@@ -100,98 +172,24 @@ int main(int p_ArgCount, char* p_Args[])
     });
 
     cmdl.parse(p_ArgCount, p_Args);
+    Config s_Config;
 
-    // Check to see if no arguments were passed
-    if (cmdl.params().empty()) {
-        PrintHelp();
+    if (!ParseConfig(cmdl, s_Config)) {
         return 0;
-    }
-
-    // Check for help
-    if (cmdl[{"-h", "--help"}]) {
-        PrintHelp();
-        return 0;
-    }
-
-    // Check for verbosity flag
-    if (cmdl[{"-v", "--verbose"}])
-        g_Verbose = true;
-
-    // Get the input file path
-    if (!(cmdl({"-i", "--input"}) >> s_InputFilePath)) {
-        std::cerr << std::format("{}err: input file path is required with -i or --input.{}", KERROR, KNRM) << std::endl;
-        return -1;
-    } else {
-        // Validate that the input file exists
-        if (!std::filesystem::exists(s_InputFilePath)) {
-            std::cerr << std::format("{}err: input file ({}) does not exist.{}", KERROR, s_InputFilePath, KNRM) << std::endl;
-            return -1;
-        }
-    }
-
-    // Get the output file path
-    if (!(cmdl({"-o", "--output"}) >> s_OutputFilePath)) {
-        std::cerr << std::format("{}err: output file path is required with -o or --output.{}", KERROR, KNRM) << std::endl;
-        return -2;
-    }
-
-    // Get the library path
-    if (!(cmdl({"-l", "--library-path"}) >> s_LibraryPath)) {
-        std::cout << std::format("{}warn: no library path is found, are you sure this is intended behavior?{}", KWARN, KNRM) << std::endl;
-    } else {
-        // Validate that the library path exists
-        if (!std::filesystem::is_directory(s_LibraryPath)) {
-            std::cerr << std::format("{}err: library path ({}) does not exist.{}", KERROR, s_LibraryPath, KNRM) << std::endl;
-            return -3;
-        }
-    }
-
-    // Get the overrides path
-    if (!(cmdl({"-r", "--overrides-path"}) >> s_OverridesPath)) {
-        if (g_Verbose)
-            std::cout << std::format("{}info: no overrides file provided.{}", KINFO, KNRM) << std::endl;
-    } else {
-        // Validate that the overrides file exists
-        if (!std::filesystem::exists(s_OverridesPath)) {
-            std::cerr << std::format("{}err: overrides file ({}) does not exist.{}", KERROR, s_OverridesPath, KNRM) << std::endl;
-            return -4;
-        }
-    }
-
-    // Get the executable type
-    std::string s_OutputExecutableType;
-    ExecutableType s_ExecutableType = ExecutableType::None;
-    if (!(cmdl({"-t", "--type"}) >> s_OutputExecutableType)) {
-        std::cerr << std::format("{}err: format type not specified, must be eboot/prx.{}", KERROR, KNRM);
-        return -5;
-    }
-
-    // Conver to lowercase
-    std::ranges::transform(s_OutputExecutableType, s_OutputExecutableType.begin(), ::tolower);
-
-    // Check if we have a prx or eboot and set the value accordingly, this will be required later on
-    if (s_OutputExecutableType == "prx")
-        s_ExecutableType = ExecutableType::Prx;
-    else if (s_OutputExecutableType == "eboot")
-        s_ExecutableType = ExecutableType::Eboot;
-    else {
-        std::cerr << std::format("{}err: format type ({}) is unrecognized.{}", KERROR, s_OutputExecutableType, KNRM);
-        return -6;
-    }
-
-    // Get the optional project name
-    if (!(cmdl({"-p", "--project-name"}) >> s_ProjectName)) {
-        std::cerr << std::format("{}info: no project name specified, defaulting to file name.{}", KINFO, KNRM) << std::endl;
-        s_ProjectName = "OpenOrbisProject"; // TODO: Implement
     }
 
     // Load all of our shared libraries
-    auto s_SharedObjectFiles= LoadLibraries(std::filesystem::path(s_LibraryPath));
+    auto s_SharedObjectFiles= LoadLibraries(std::filesystem::path(s_Config.InputLibraryPath));
+
+    // Check to see if there were no libraries loaded
     if (s_SharedObjectFiles.empty()) {
-        if (!s_LibraryPath.empty())
-            std::cout << std::format("{}warn: The path '{}' contains no libraries.{}", KWARN, s_LibraryPath, KNRM) << std::endl;
+
+        // If the library path is not empty, display a warning
+        if (!s_Config.InputLibraryPath.empty())
+            std::cout << std::format("{}warn: The path '{}' contains no libraries.{}", KWARN, s_Config.InputLibraryPath, KNRM) << std::endl;
     }
     else {
+        // Parse all of the shared library files
         for (auto& s_SharedLibraryInfo : s_SharedObjectFiles) {
             auto s_ModuleName = s_SharedLibraryInfo->GetModuleName();
             if (s_ModuleName.empty())
@@ -220,7 +218,7 @@ int main(int p_ArgCount, char* p_Args[])
         }
     }
 
-#if defined(DEBUG)
+#if defined(CDEBUG)
     if (g_Verbose) {
         std::cout << "Module : Library Pairs" << std::endl;
         for (auto& s_ElfInfo : s_SharedObjectFiles) {
@@ -230,11 +228,11 @@ int main(int p_ArgCount, char* p_Args[])
 #endif
 
     // Open our input elf for reading
-    ElfInfo s_InputElfInfo(s_InputFilePath);
+    ElfInfo s_InputElfInfo(s_Config.InputFilePath);
     auto& s_InputElf = s_InputElfInfo.GetElfFile();
 
-    ELFIO::Elf_Half s_ElfType = ELFIO::ET_NONE;
-    if (!GetSceElfType(s_InputElf, s_ElfType)) {
+    auto s_ElfType = static_cast<uint16_t>(LIEF::ELF::Header::FILE_TYPE::NONE);
+    if (!Utils::GetSceElfType(s_InputElf, s_ElfType)) {
         std::cerr << std::format("{}err: could not determine elf type.{}", KERROR, KNRM) << std::endl;
         return -7;
     }
@@ -456,9 +454,9 @@ int main(int p_ArgCount, char* p_Args[])
     // In BF4, this is 20 bytes + 4 zero's, then a null terminator
 
     // Add the fingerprint to our final dynamic library data
-    WriteToBuffer(s_FinalData, s_Fingerprint.data(), s_Fingerprint.size());
+    Utils::WriteToBuffer(s_FinalData, s_Fingerprint.data(), s_Fingerprint.size());
 
-    Align(s_FinalData, 8);
+    Utils::Align(s_FinalData, 8);
 
     // Hold module list data (each module name + .prx)
     std::vector<uint8_t> s_ModuleListData;
@@ -475,10 +473,10 @@ int main(int p_ArgCount, char* p_Args[])
     std::vector<std::string> s_ParsedLibraryOrder;
 
     // Track the DT_SCE_IMPORT_LIB and DT_SCE_IMPORT_LIB_ATTR's
-    std::vector<ELFIO::Elf64_Dyn> s_SceImportEntries;
+    std::vector<LIEF::ELF::DynamicEntry> s_SceImportEntries;
 
     // Track the DT_SCE_NEEDED_MODULE
-    std::vector<ELFIO::Elf64_Dyn> s_SceNeededModules;
+    std::vector<LIEF::ELF::DynamicEntry> s_SceNeededModules;
 
     // Save the start of the module list
     const auto s_ModuleListStartOffset = s_FinalData.size();
@@ -491,7 +489,7 @@ int main(int p_ArgCount, char* p_Args[])
         s_ModuleListOffsets.insert_or_assign(s_ModuleNameWithoutExtension, s_ModuleListData.size());
 
         // Add the data to our range
-        WriteToBuffer(s_ModuleListData, s_ModuleNameWithExtension.data(), s_ModuleNameWithExtension.size());
+        Utils::WriteToBuffer(s_ModuleListData, s_ModuleNameWithExtension.data(), s_ModuleNameWithExtension.size());
 
         // Add null terminator in between entries
         s_ModuleListData.push_back(0);
@@ -520,7 +518,7 @@ int main(int p_ArgCount, char* p_Args[])
                 // Add the library string table
                 s_LibraryListOffsets.insert_or_assign(s_LibraryName, s_LibraryListData.size());
 
-                WriteToBuffer(s_LibraryListData, s_LibraryName.data(), s_LibraryName.size());
+                Utils::WriteToBuffer(s_LibraryListData, s_LibraryName.data(), s_LibraryName.size());
                 s_LibraryListData.push_back(0);
             }
         }
@@ -530,22 +528,22 @@ int main(int p_ArgCount, char* p_Args[])
     s_FinalData.push_back(0);
 
     // Add the module list data
-    WriteToBuffer(s_FinalData, s_ModuleListData.data(), s_ModuleListData.size());
+    Utils::WriteToBuffer(s_FinalData, s_ModuleListData.data(), s_ModuleListData.size());
 
     // Add the library list data
     auto s_LibraryListStartOffset = s_FinalData.size();
-    WriteToBuffer(s_FinalData, s_LibraryListData.data(), s_LibraryListData.size());
+    Utils::WriteToBuffer(s_FinalData, s_LibraryListData.data(), s_LibraryListData.size());
 
     // Add the file path
     auto s_FilePathStartOffset = s_FinalData.size();
-    WriteToBuffer(s_FinalData, s_InputFilePath.data(), s_InputFilePath.size());
+    Utils::WriteToBuffer(s_FinalData, s_Config.InputFilePath.data(), s_Config.InputFilePath.size());
     s_FinalData.push_back(0);
 
     // Add the project name
-    WriteToBuffer(s_FinalData, s_ProjectName.data(), s_ProjectName.size());
+    Utils::WriteToBuffer(s_FinalData, s_Config.ProjectName.data(), s_Config.ProjectName.size());
     s_FinalData.push_back(0);
 
-#if defined(DEBUG)
+#if defined(CDEBUG)
     std::ofstream("dynlibdata_step1.bin", std::ios::binary).write(reinterpret_cast<const char*>(s_FinalData.data()), static_cast<std::streamsize>(s_FinalData.size()));
     std::ofstream("moduletable.bin", std::ios::binary).write(reinterpret_cast<const char*>(s_ModuleListData.data()), static_cast<std::streamsize>(s_ModuleListData.size()));
     std::ofstream("librarytable.bin", std::ios::binary).write(reinterpret_cast<const char*>(s_LibraryListData.data()), static_cast<std::streamsize>(s_LibraryListData.size()));
@@ -577,17 +575,17 @@ int main(int p_ArgCount, char* p_Args[])
      */
 
     // After the end of dynstr align by 8
-    Align(s_FinalData, 8);
+    Utils::Align(s_FinalData, 8);
 
     // Get the sections count
-    const auto s_InputElfSectionsCount = s_InputElf.sections.size();
+    const auto s_InputElfSectionsCount = s_InputElf.sections().size();
 
     // TODO: Handle symbol table after the NIDs
 
     std::vector<uint8_t> s_SymbolData;
 
-    // Add the no type entry
-    ELFIO::Elf64_Sym s_NoTypeSym = {
+    // TODO: Add the no type entry
+    /*ELFIO::Elf64_Sym s_NoTypeSym = {
         .st_name = 0,
         .st_info = ELFIO::STB_LOCAL | ELFIO::STT_NOTYPE,
         .st_other = 0,
@@ -607,10 +605,10 @@ int main(int p_ArgCount, char* p_Args[])
         .st_value = 0,
         .st_size = 0,
     };
-    WriteToBuffer(s_SymbolData, &s_SectionEntrySym, sizeof(s_SectionEntrySym));
+    WriteToBuffer(s_SymbolData, &s_SectionEntrySym, sizeof(s_SectionEntrySym));*/
 
     // Add external symbol entries
-    for (auto s_InputSectionIndex = 0; s_InputSectionIndex < s_InputElfSectionsCount; s_InputSectionIndex++) {
+    /*for (auto s_InputSectionIndex = 0; s_InputSectionIndex < s_InputElfSectionsCount; s_InputSectionIndex++) {
         ELFIO::section* s_InputSection = s_InputElf.sections[s_InputSectionIndex];
 
         // Filter out anything that is not SHT_DYNAMIC with the name .dynamic
@@ -630,9 +628,9 @@ int main(int p_ArgCount, char* p_Args[])
             if (!s_Dynamic.get_entry(s_SymbolIndex, s_Tag, s_Value, s_String))
                 continue;
         }
-    }
+    }*/
 
-#if defined(DEBUG)
+#if defined(CDEBUG)
     std::ofstream("symboldata.bin", std::ios::binary).write(reinterpret_cast<const char*>(s_SymbolData.data()), static_cast<std::streamsize>(s_SymbolData.size()));
 #endif
 
@@ -665,20 +663,20 @@ int main(int p_ArgCount, char* p_Args[])
         // The indexes into the library list start at index 0, and the indexes into the module list start at index 1
 
         // Get the module index encoded (it starts at 1 for some odd reason)
-        auto s_ModuleIndexEncoded = EncodeIndex(s_ModuleIndex + 1);
+        auto s_ModuleIndexEncoded = Utils::EncodeIndex(s_ModuleIndex + 1);
 
         // Get the library index encoded (starts at 0)
-        auto s_LibraryIndexEncoded = EncodeIndex(s_LibraryIndex);
+        auto s_LibraryIndexEncoded = Utils::EncodeIndex(s_LibraryIndex);
 
         // Get the import (NID) name
         std::string s_ImportIdName = s_Mapping->GetName();
-        auto s_ImportId = EncodeName(s_ImportIdName);
+        auto s_ImportId = Utils::EncodeName(s_ImportIdName);
 
         // Create the final chain
         auto s_FinalOutput = std::format("{}#{}#{}", s_ImportId, s_LibraryIndexEncoded, s_ModuleIndexEncoded);
 
         // Add to our import id table, with null terminator
-        WriteToBuffer(s_ImportIdData, s_FinalOutput.data(), s_FinalOutput.size());
+        Utils::WriteToBuffer(s_ImportIdData, s_FinalOutput.data(), s_FinalOutput.size());
         s_ImportIdData.push_back(0);
 
         // The upper 32-bits should contain the module index multiplied by 0x10000 with 0x1 added.
@@ -701,7 +699,8 @@ int main(int p_ArgCount, char* p_Args[])
             .Id = static_cast<uint16_t>(s_ModuleIndex + 1)
         };
 
-        ELFIO::Elf64_Dyn s_SceNeededModule =
+        // TODO: Fix this shit
+        /*ELFIO::Elf64_Dyn s_SceNeededModule =
         {
             .d_tag = DT_SCE_NEEDED_MODULE, // DT_SCE_NEEDED_MODULE
             .d_un ={
@@ -709,8 +708,10 @@ int main(int p_ArgCount, char* p_Args[])
             }
         };
 
-        if (std::ranges::find_if(s_SceNeededModules, [&](const ELFIO::Elf64_Dyn p_Dyn) {
-            return p_Dyn.d_tag == s_SceNeededModule.d_tag && p_Dyn.d_un.d_val == s_SceNeededModule.d_un.d_val;
+        s_SceNeededModules[0].tag();
+
+        if (std::ranges::find_if(s_SceNeededModules, [&](const LIEF::ELF::DynamicEntry& p_Dyn) {
+            return p_Dyn.tag() == s_SceNeededModule.tag() && p_Dyn.value() == s_SceNeededModule.value();
         }) == s_SceNeededModules.end())
             s_SceNeededModules.push_back(s_SceNeededModule);
 
@@ -746,113 +747,47 @@ int main(int p_ArgCount, char* p_Args[])
         };
 
         s_SceImportEntries.push_back(s_SceImportLib);
-        s_SceImportEntries.push_back(s_SceImportLibAttr);
+        s_SceImportEntries.push_back(s_SceImportLibAttr);*/
     }
 
     // Add our nid table
-    WriteToBuffer(s_FinalData, s_ImportIdData.data(), s_ImportIdData.size());
+    Utils::WriteToBuffer(s_FinalData, s_ImportIdData.data(), s_ImportIdData.size());
 
     // Add the Dynamic Symbols
-    WriteToBuffer(s_FinalData, s_SymbolData.data(), s_SymbolData.size());
+    Utils::WriteToBuffer(s_FinalData, s_SymbolData.data(), s_SymbolData.size());
 
     // Handle the DT_SCE_* entries
-    ELFIO::Elf64_Dyn s_SceStrTab = {
-        .d_tag = DT_SCE_STRTAB,
-        .d_un.d_val = s_ModuleListStartOffset
-    };
+    LIEF::ELF::DynamicEntry s_SceStrTabEntry(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_STRTAB), s_ModuleListStartOffset);
+    LIEF::ELF::DynamicEntry s_SceSymTabEntry(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_SYMTAB), 0); // TODO: Implement
+    LIEF::ELF::DynamicEntry s_SceHashSzEntry(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_HASHSZ), 0); // TODO: Implement
+    LIEF::ELF::DynamicEntry s_SceSymTabSzEntry(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_SYMTABSZ), 0); // TODO: Implement
+    LIEF::ELF::DynamicEntry s_ScePltGotEntry(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_PLTGOT), 0);
 
-    ELFIO::Elf64_Dyn s_SceSymTab = {
-        .d_tag = DT_SCE_SYMTAB,
-        .d_un.d_val = 0 // TODO: Implement
-    };
+    LIEF::ELF::DynamicEntry s_SceJmpRelEntry(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_JMPREL), 0);
+    LIEF::ELF::DynamicEntry s_ScePltRelSzEntry(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_PLTRELSZ), 0);
+    LIEF::ELF::DynamicEntry s_ScePltRelEntry(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_PLTREL), 0);
 
-    ELFIO::Elf64_Dyn s_SceHashSz = {
-        .d_tag = DT_SCE_HASHSZ,
-        .d_un.d_val = 0 // TODO: Implement
-    };
+    LIEF::ELF::DynamicEntry s_SceRelaEntry(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_RELA), 0);
+    LIEF::ELF::DynamicEntry s_SceRelaSzEntry(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_RELASZ), 0);
 
-    ELFIO::Elf64_Dyn s_SceSymTabSz = {
-        .d_tag = DT_SCE_SYMTABSZ,
-        .d_un.d_val = 0 // TODO: Implement
-    };
+    LIEF::ELF::DynamicEntry s_SceRelaEntEntry(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_RELAENT), 0);
+    LIEF::ELF::DynamicEntry s_SceSymEntEntry(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_SYMENT), 0);
 
-    ELFIO::Elf64_Dyn s_ScePltGot = {
-        .d_tag = DT_SCE_PLTGOT,
-        .d_un.d_val = 0 // TODO: Implement
-    };
+    LIEF::ELF::DynamicEntry s_SceModuleInfoEntry(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_MODULE_INFO), 0);
+    LIEF::ELF::DynamicEntry s_SceModuleAttrEntry(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_MODULE_ATTR), 0);
 
-    ELFIO::Elf64_Dyn s_SceJmpRel = {
-        .d_tag = DT_SCE_JMPREL,
-        .d_un.d_val = 0 // TODO: Implement
-    };
+    LIEF::ELF::DynamicEntry s_SceFileNameEntry(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_FILENAME), 0);
 
-    ELFIO::Elf64_Dyn s_ScePltRelSz = {
-        .d_tag = DT_SCE_PLTRELSZ,
-        .d_un.d_val = 0 // TODO: Implement
-    };
+    LIEF::ELF::DynamicEntry s_SceFingerprintEntry(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_FINGERPRINT), 0);
 
-    ELFIO::Elf64_Dyn s_ScePltRel = {
-        .d_tag = DT_SCE_PLTREL,
-        .d_un.d_val = 0 // TODO: Implement
-    };
-
-    ELFIO::Elf64_Dyn s_SceRela = {
-        .d_tag = DT_SCE_RELA,
-        .d_un.d_val = 0 // TODO: Implement
-    };
-
-    ELFIO::Elf64_Dyn s_SceRelaSz = {
-        .d_tag = DT_SCE_RELASZ,
-        .d_un.d_val = 0 // TODO: Implement
-    };
-
-    ELFIO::Elf64_Dyn s_SceRelaEnt = {
-        .d_tag = DT_SCE_RELAENT,
-        .d_un.d_val = 0 // TODO: Implement
-    };
-
-    ELFIO::Elf64_Dyn s_SceSymEnt = {
-        .d_tag = DT_SCE_SYMENT,
-        .d_un.d_val = 0 // TODO: Implement
-    };
-
-    // Handle DT_SCE_MODULE_INFO
-    ELFIO::Elf64_Dyn s_SceModuleInfo = {
-        .d_tag = DT_SCE_MODULE_INFO, // DT_SCE_MODULE_INFO
-        .d_un = {
-            .d_val = 0 // TODO: This points to the module name of this executable in the dynlib table
-        }
-    };
-    // HANDLE DT_SCE_MODULE_ATTR
-    ELFIO::Elf64_Dyn s_SceModuleAttr = {
-        .d_tag = DT_SCE_MODULE_ATTR, // DT_SCE_MODULE_ATTR
-        .d_un = {
-            .d_val = 0 // This is zero in PVZ3
-        }
-    };
-
-    // Handle DT_SCE_FILENAME
-    ELFIO::Elf64_Dyn s_SceFileName = {
-        .d_tag = DT_SCE_FILENAME, // DT_SCE_FILENAME
-        .d_un ={
-            .d_val = s_FilePathStartOffset
-        }
-    };
-
-    ELFIO::Elf64_Dyn s_SceFingerprint = {
-        .d_tag = DT_SCE_FINGERPRINT, // DT_SCE_FINGERPRINT
-        .d_un = {
-            .d_val = 0
-        }
-    };
-
-#if defined(DEBUG)
+#if defined(CDEBUG)
     std::ofstream("importiddata.bin", std::ios::binary).write(reinterpret_cast<const char*>(s_ImportIdData.data()), static_cast<std::streamsize>(s_ImportIdData.size()));
     std::ofstream("dynlibdata.bin", std::ios::binary).write(reinterpret_cast<const char*>(s_FinalData.data()), static_cast<std::streamsize>(s_FinalData.size()));
 #endif
 
 
-    // Iterate all sections
+    // TODO: Iterate all sections
+    /*
     for (auto s_InputSectionIndex = 0; s_InputSectionIndex < s_InputElfSectionsCount; s_InputSectionIndex++) {
         ELFIO::section* s_InputSection = s_InputElf.sections[s_InputSectionIndex];
 
@@ -897,37 +832,48 @@ int main(int p_ArgCount, char* p_Args[])
                 // ELFIO::DF_TEXTREL
             }
         }
+    }*/
+
+    // Create the custom segment (.sce_special) with the custom content
+    LIEF::ELF::Segment s_SceSpecialSegment;
+    s_SceSpecialSegment.type(static_cast<LIEF::ELF::Segment::TYPE>(PT_SCE_DYNLIBDATA));
+    s_SceSpecialSegment.add(LIEF::ELF::Segment::FLAGS::R);
+    s_SceSpecialSegment.alignment(0x10);
+
+    // SCE Comment
+    LIEF::ELF::Segment s_SceCommentSegment;
+    s_SceCommentSegment.type(static_cast<LIEF::ELF::Segment::TYPE>(PT_SCE_COMMENT));
+    s_SceCommentSegment.add(LIEF::ELF::Segment::FLAGS::NONE);
+    s_SceCommentSegment.alignment(0x10);
+
+    // SCE Version
+    LIEF::ELF::Segment s_SceVersionSegment;
+    s_SceVersionSegment.type(static_cast<LIEF::ELF::Segment::TYPE>(PT_SCE_VERSION));
+    s_SceVersionSegment.add(LIEF::ELF::Segment::FLAGS::NONE);
+    s_SceVersionSegment.alignment(0x10);
+
+    // SCE Dynamic Library Data
+    /*LIEF::ELF::Section s_Section(".sce_special", LIEF::ELF::Section::TYPE::PROGBITS);
+    s_Section.add(LIEF::ELF::Section::FLAGS::ALLOC);
+    s_Section.content(std::vector<uint8_t>());
+    s_Section.alignment(0x4000);*/
+
+    // SCE Process Param
+    LIEF::ELF::Section s_ParamSection;
+    if (s_Config.Type == Config::ExecutableType::Prx) {
+        s_ParamSection = LIEF::ELF::Section(".sce_module_param", static_cast<LIEF::ELF::Section::TYPE>(PT_SCE_MODULE_PARAM));
+    } else if (s_Config.Type == Config::ExecutableType::Eboot) {
+        s_ParamSection = LIEF::ELF::Section(".sce_process_param", static_cast<LIEF::ELF::Section::TYPE>(PT_SCE_PROC_PARAM));
     }
 
-    // Add the dynlib segment and section
-    ELFIO::section* s_DynlibSection = s_InputElf.sections.add(".dynlibdata");
-    s_DynlibSection->set_type(ELFIO::SHT_PROGBITS);
-    s_DynlibSection->set_flags(ELFIO::SHF_STRINGS); // This is 0
-    s_DynlibSection->set_addr_align(0x10);
-
-    s_DynlibSection->set_data(reinterpret_cast<const char *>(s_FinalData.data()), s_FinalData.size());
-
-    // Add the new segment (program header)
-    ELFIO::segment* s_DynlibSegment = s_InputElf.segments.add();
-    s_DynlibSegment->set_type(PT_SCE_DYNLIBDATA); // PT_SCE_DYNLIBDATA
-    s_DynlibSegment->set_virtual_address(0);
-    s_DynlibSegment->set_physical_address(0);
-    s_DynlibSegment->set_flags(ELFIO::PF_R);
-    s_DynlibSegment->set_align(0x10);
-    s_DynlibSegment->add_section_index(s_DynlibSection->get_index(), s_DynlibSection->get_addr_align());
 
     // Update the ELF type
-    s_InputElf.set_type(s_ElfType);
+    // s_InputElf.set_type(s_ElfType);
 
-    // Validate the ELF is somewhat correct
-    if (auto s_ValidationLog = s_InputElf.validate(); !s_ValidationLog.empty() && g_Verbose)
-        std::cout << std::format("{}info: validation returned ({}).{}", KINFO, s_ValidationLog, KNRM) << std::endl;
+
 
     // Save the output elf file
-    if (!s_InputElf.save(s_OutputFilePath)) {
-        std::cerr << std::format("{}err: could not save output elf.{}", KERROR, KNRM) << std::endl;
-        return -8;
-    }
+    s_InputElfInfo.GetElfFile().write(s_Config.OutputFilePath);
     return 0;
 }
 
@@ -989,164 +935,4 @@ std::vector<std::shared_ptr<ElfInfo>> LoadLibraries(const std::filesystem::path&
     }
 
     return s_Libraries;
-}
-
-std::string GenerateFingerprint() {
-    static constexpr char kAlphabet[] =
-    "0123456789"
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-    "abcdefghijklmnopqrstuvwxyz";
-    static constexpr std::size_t kAlphabetLen = sizeof(kAlphabet) - 1; // exclude '\0'
-
-    std::array<unsigned char, 20> out{};
-
-    // Seed once per thread from OS entropy.
-    thread_local std::mt19937_64 rng{ std::random_device{}() };
-    std::uniform_int_distribution<std::size_t> dist(0, kAlphabetLen - 1);
-
-    for (auto& c : out)
-        c = kAlphabet[dist(rng)];
-
-    return std::string(out.begin(), out.end());
-}
-
-char EncodeIndex(const uint32_t p_Index) {
-    static std::string c_IndexEncodingTable("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-");
-
-    if (p_Index >= c_IndexEncodingTable.size())
-        throw std::exception();
-
-    return c_IndexEncodingTable[p_Index];
-}
-
-std::string EncodeName(const std::string p_Name) {
-    static std::array<uint8_t, 16> c_ImportKey = { 0x51, 0x8D, 0x64, 0xA6, 0x35, 0xDE, 0xD8, 0xC1, 0xE6, 0xB0, 0x39, 0xB1, 0xC3, 0xE5, 0x52, 0x30 };
-
-    std::vector<uint8_t> s_Data;
-    s_Data.resize(p_Name.size() + c_ImportKey.size());
-
-    // Copy the name First
-    std::memcpy(s_Data.data(), p_Name.data(), p_Name.size());
-
-    // Copy the import id key suffix
-    std::memcpy(s_Data.data() + p_Name.size(), c_ImportKey.data(), c_ImportKey.size());
-
-    // Create a new SHA1 hash of the combined data
-    std::array<uint8_t, 20> s_Digest {};
-    SHA1(s_Data.data(), s_Data.size(), s_Digest.data());
-
-    // Copy out the first 8 bytes
-    std::array<uint8_t, 8> s_FirstBytes {};
-    std::memcpy(s_FirstBytes.data(), s_Digest.data(), 8);
-
-    // Validate we are running this on a little endian based computer, otherwise reverse the array
-    if (std::endian::native == std::endian::little)
-        std::ranges::reverse(s_FirstBytes);
-
-    auto s_EncodedResult = base64_encode(s_FirstBytes);
-
-    // Convert the result to a base64 string, replacing '/' with '-' and removing all the '=' that are usually used for padding in a base64 string
-    std::ranges::replace(s_EncodedResult, '/', '-');
-    if (!s_EncodedResult.empty() && s_EncodedResult.back() == '=')
-        s_EncodedResult.pop_back();
-
-    return s_EncodedResult;
-}
-
-std::string base64_encode(std::span<const uint8_t> in) {
-    static constexpr char t[] =
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    std::string out; out.reserve(((in.size() + 2) / 3) * 4);
-
-    std::size_t i = 0;
-    for (; i + 2 < in.size(); i += 3) {
-        std::uint32_t v = (std::uint32_t(in[i]) << 16) | (std::uint32_t(in[i+1]) << 8) | in[i+2];
-        out.push_back(t[(v >> 18) & 63]); out.push_back(t[(v >> 12) & 63]);
-        out.push_back(t[(v >>  6) & 63]); out.push_back(t[(v >>  0) & 63]);
-    }
-
-    if (i < in.size()) {
-        std::uint32_t v = std::uint32_t(in[i]) << 16;
-        out.push_back(t[(v >> 18) & 63]);
-        if (i + 1 < in.size()) {
-            v |= std::uint32_t(in[i+1]) << 8;
-            out.push_back(t[(v >> 12) & 63]);
-            out.push_back(t[(v >>  6) & 63]);
-            out.push_back('=');
-        } else {
-            out.push_back(t[(v >> 12) & 63]);
-            out.push_back('=');
-            out.push_back('=');
-        }
-    }
-    return out;
-}
-
-bool GetSceElfType(const ELFIO::elfio &p_Elf, ELFIO::Elf_Half& p_DeterminedType) {
-    const auto s_InputElfType = p_Elf.get_type();
-    const auto s_SegmentCount = p_Elf.segments.size();
-
-    const auto s_EntryPoint = p_Elf.get_entry();
-
-    bool s_InterpFound = false;
-    bool s_DynamicFound = false;
-
-    // Check if this is an ET_REL
-    if (s_InputElfType == ELFIO::ET_REL && s_SegmentCount == 0) {
-        p_DeterminedType = ELFIO::DT_REL;
-        std::cout << std::format("{}warn: input elf is of type DT_REL, this is not normal and should be checked.{}", KWARN, KNRM) << std::endl;
-        return true;
-    }
-
-    for (auto s_SegmentIndex = 0; s_SegmentIndex < s_SegmentCount; ++s_SegmentIndex) {
-        const auto& s_Segment = p_Elf.segments[s_SegmentIndex];
-
-        switch (s_Segment->get_type()) {
-            case ELFIO::PT_DYNAMIC:
-                s_DynamicFound = true;
-                break;
-            case ELFIO::PT_INTERP:
-                s_InterpFound = true;
-                break;
-            default:
-                break;
-        }
-    }
-
-    // Check for static executable
-    if (s_InputElfType == ELFIO::ET_EXEC && !s_InterpFound && !s_DynamicFound) {
-        std::cout << std::format("{}info: Input ELF type mapped to ET_SCE_EXEC.{}", KINFO, KNRM) << std::endl;
-        p_DeterminedType = ET_SCE_EXEC;
-        return true;
-    }
-
-    // Check for dynamic executable
-    // Dynamic ET_EXEC has a fixed absolute VA at link type
-    // This means the kernel *must* load at the exact address
-    // The loader maps in/resolves shared libraries, but the executable itself doesn't move
-    // ASLR cannot apply to executables own code/data only to the stack, heap, shared librares
-    if (s_InputElfType == ELFIO::ET_EXEC && s_InterpFound && s_DynamicFound) {
-        std::cout << std::format("{}info: Input ELF type mapped to ET_SCE_EXEC_ASLR.{}", KINFO, KNRM) << std::endl;
-        p_DeterminedType = ET_SCE_EXEC_ASLR; // Is this correct?
-        return true;
-    }
-
-    // Check for PIE/ASLR executable
-    if (s_InputElfType == ELFIO::ET_DYN && s_DynamicFound && s_EntryPoint != 0) {
-        std::cout << std::format("{}info: Input ELF type mapped to ET_SCE_EXEC_ASLR.{}", KINFO, KNRM) << std::endl;
-        p_DeterminedType = ET_SCE_EXEC_ASLR;
-        return true;
-    }
-
-    // Check for shared library
-    if (s_InputElfType == ELFIO::ET_DYN && s_DynamicFound && s_EntryPoint == 0) {
-        std::cout << std::format("{}info: Input ELF type mapped to ET_SCE_DYNAMIC.{}", KINFO, KNRM) << std::endl;
-        p_DeterminedType = ET_SCE_DYNAMIC;
-        return true;
-    }
-
-    // We could not automatically determine the elf type
-    std::cerr << std::format("{}err: could not auto-determine elf type.{}", KERROR, KNRM) << std::endl;
-
-    return false;
 }

@@ -6,14 +6,17 @@
 #define CREATE_FSELF_CPP_ELF_INFO_H
 #include <filesystem>
 #include <string>
-#include <elfio/elfio.hpp>
+#include <LIEF/LIEF.hpp>
+#include <LIEF/ELF.hpp>
 #include <utility>
+#include <memory>
+#include <iostream>
 
 class ElfInfo
 {
 private:
     std::filesystem::path m_FilePath;
-    ELFIO::elfio m_ElfFile;
+    std::unique_ptr<LIEF::ELF::Binary> m_ElfFile;
 
 public:
     const std::string c_FInfoPrefix = ".openorbis.finfo.";
@@ -22,7 +25,8 @@ public:
     explicit ElfInfo(std::filesystem::path p_FilePath) :
         m_FilePath(std::move(p_FilePath)) {
 
-        if (!m_ElfFile.load(m_FilePath.string())) {
+        m_ElfFile = LIEF::ELF::Parser::parse(m_FilePath.string());
+        if (!m_ElfFile) {
             std::cerr << "[ElfInfo] Failed to load ELF file: " << m_FilePath << std::endl;
             return;
         }
@@ -34,15 +38,13 @@ public:
     [[nodiscard]] std::vector<std::string> GetNeededLibraries() const;
     [[nodiscard]] std::vector<std::string> GetFunctions() const;
     [[nodiscard]] std::vector<std::string> GetObjects() const;
-    [[nodiscard]] ELFIO::elfio& GetElfFile();
+    [[nodiscard]] LIEF::ELF::Binary& GetElfFile() const;
     [[nodiscard]] bool ValidateELF() const;
 
 protected:
-    [[nodiscard]] std::vector<std::string> GetSymbolNamesByType(unsigned char p_Type) const;
+    [[nodiscard]] std::string GetStubByName(const std::string_view& p_Prefix) const;
 
-    [[nodiscard]] std::string GetStubByName(const std::string& p_Prefix) const;
-
-    static void replace_all(std::string& s, std::string_view from, std::string_view to) {
+    static void replace_all(std::string& s, const std::string_view from, const std::string_view to) {
         if (from.empty()) return;
 
         std::size_t pos = 0;

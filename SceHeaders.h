@@ -33,7 +33,12 @@ enum {
 
 // Program header types
 enum {
-    PT_SCE_DYNLIBDATA       = 0x61000000
+    PT_SCE_DYNLIBDATA       = 0x61000000,   // Dynamic Linking Data
+    PT_SCE_PROC_PARAM       = 0x61000001,   // Process Parameters
+    PT_SCE_MODULE_PARAM     = 0x61000002,   // Module Parameters
+    PT_SCE_RELRO            = 0x61000010,    // Read-Only Reallocation Data
+    PT_SCE_COMMENT          = 0x6FFFFF00,
+    PT_SCE_VERSION          = 0x6FFFFF01
 };
 
 

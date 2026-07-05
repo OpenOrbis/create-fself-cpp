@@ -17,114 +17,95 @@ std::string ElfInfo::GetFileLocation() const {
 }
 
 std::vector<std::string> ElfInfo::GetNeededLibraries() const {
+    // Hold our list of needed libraries
     std::vector<std::string> s_NeededLibraries;
 
-    // Get the sections count
-    const auto s_InputElfSectionsCount = m_ElfFile.sections.size();
+    // Iterate all of the dynamic entries
+    for (const LIEF::ELF::DynamicEntry& s_Entry : GetElfFile().dynamic_entries()) {
 
-    // Iterate all sections
-    for (auto s_InputSectionIndex = 0; s_InputSectionIndex < s_InputElfSectionsCount; s_InputSectionIndex++) {
-        ELFIO::section* s_InputSection = m_ElfFile.sections[s_InputSectionIndex];
+        // Get the tag of the dynamic entry
+        auto s_Tag = s_Entry.tag();
+        // auto s_Value = s_Entry.value();
 
-        // Filter out anything that is not SHT_DYNAMIC with the name .dynamic
-        if (s_InputSection->get_type() != ELFIO::SHT_DYNAMIC ||
-            s_InputSection->get_name() != ".dynamic")
+        // We only want the needed dynamic tags
+        if (s_Tag != LIEF::ELF::DynamicEntry::TAG::NEEDED)
             continue;
 
-        // Use ELFIO's accessor
-        const ELFIO::dynamic_section_accessor s_Dynamic(m_ElfFile, s_InputSection);
+        // Get the library name
+        const auto& s_Library = static_cast<const LIEF::ELF::DynamicEntryLibrary&>(s_Entry);
+        std::string s_String = s_Library.name();
 
-        // Get the count of dynamic entries
-        const auto s_DynamicCount = s_Dynamic.get_entries_num();
+        // Strip the .so from the library name
+        replace_all(s_String, ".so", "");
 
-        // Iterate all dynamic entries
-        for (auto s_DynamicEntryIndex = 0; s_DynamicEntryIndex < s_DynamicCount; s_DynamicEntryIndex++) {
-            ELFIO::Elf_Xword s_Tag = 0;
-            ELFIO::Elf_Xword s_Value = 0;
-            std::string s_String;
-
-            // Get the dynamic entry
-            if (!s_Dynamic.get_entry(s_DynamicEntryIndex, s_Tag, s_Value, s_String))
-                continue;
-
-            // We only want the needed dynamic tags
-            if (s_Tag != ELFIO::DT_NEEDED)
-                continue;
-
-            replace_all(s_String, ".so", "");
-
-            s_NeededLibraries.push_back(s_String);
-        }
+        // Add the library to our list
+        s_NeededLibraries.push_back(s_String);
     }
 
     return s_NeededLibraries;
 }
 
 std::vector<std::string> ElfInfo::GetFunctions() const {
-    return GetSymbolNamesByType(ELFIO::STT_FUNC);
+    std::vector<std::string> s_FunctionNames;
+
+    for (const LIEF::Function& s_Function : GetElfFile().functions()) {
+        s_FunctionNames.push_back(s_Function.name());
+    }
+
+    return s_FunctionNames;
 }
 
 std::vector<std::string> ElfInfo::GetObjects() const {
-    return GetSymbolNamesByType(ELFIO::STT_OBJECT);
-}
+    // ELF Files have 2 separate symbol tables and STT_OBJECT symbols can be in one, another, or both
+    std::vector<std::string> s_ObjectNames;
 
-std::vector<std::string> ElfInfo::GetSymbolNamesByType(unsigned char p_Type) const {
-    std::vector<std::string> s_Functions;
-
-    const auto s_SectionsCount = m_ElfFile.sections.size();
-    for (auto s_SectionIndex = 0; s_SectionIndex < s_SectionsCount; s_SectionIndex++) {
-        ELFIO::section* s_Section = m_ElfFile.sections[s_SectionIndex];
-
-        if (s_Section->get_name() != ".symtab")
-            continue;
-
-        if (s_Section->get_type() != ELFIO::SHT_SYMTAB)
-            continue;
-
-        const ELFIO::symbol_section_accessor s_Symbols(m_ElfFile, s_Section);
-
-        const auto s_SymbolCount = s_Symbols.get_symbols_num();
-        for (auto s_SymbolIndex = 0; s_SymbolIndex < s_SymbolCount; s_SymbolIndex++) {
-            std::string s_SymbolName;
-            ELFIO::Elf64_Addr s_SymbolAddress = 0;
-            unsigned char s_Type = 0;
-            unsigned char s_Bind = 0;
-            ELFIO::Elf_Xword s_SymbolSize = 0;
-            unsigned char s_Other = 0;
-            ELFIO::Elf_Half s_SectionIndexRef = 0;
-            if (!s_Symbols.get_symbol(s_SymbolIndex, s_SymbolName, s_SymbolAddress, s_SymbolSize, s_Bind, s_Type, s_SectionIndexRef, s_Other))
+    // Iterate through dynamic symbols and look for objects
+    for (const LIEF::ELF::Symbol& s_Symbol : GetElfFile().dynamic_symbols()) {
+        if (s_Symbol.type() == LIEF::ELF::Symbol::TYPE::OBJECT) {
+            // We only care about imported symbols
+            if (!s_Symbol.is_imported())
                 continue;
 
-            if (s_Type != p_Type)
-                continue;
-
-            s_Functions.push_back(s_SymbolName);
+            s_ObjectNames.push_back(s_Symbol.name());
         }
     }
 
-    return s_Functions;
+    // Iterate through static symbols and look for objects
+    for (const LIEF::ELF::Symbol& s_Symbol : GetElfFile().symtab_symbols()) {
+        if (s_Symbol.type() == LIEF::ELF::Symbol::TYPE::OBJECT) {
+            // We only care about imported symbols
+            if (!s_Symbol.is_imported())
+                continue;
+
+            s_ObjectNames.push_back(s_Symbol.name());
+        }
+    }
+
+    return s_ObjectNames;
 }
 
-ELFIO::elfio & ElfInfo::GetElfFile() {
-    return m_ElfFile;
+LIEF::ELF::Binary& ElfInfo::GetElfFile() const {
+    return *m_ElfFile;
 }
 
 bool ElfInfo::ValidateELF() const {
+    const auto& s_ElfFile = GetElfFile();
+
     // Validate ELF class
-    auto s_Class = m_ElfFile.get_class();
-    if (s_Class != ELFIO::ELFCLASS64) {
+    const auto s_Class = s_ElfFile.header().identity_class();
+    if (s_Class != LIEF::ELF::Header::CLASS::ELF64) {
         std::cerr << "err: invalid class" << std::endl;
         return false;
     }
 
     // Validate LSB
-    if (m_ElfFile.get_encoding() != ELFIO::ELFDATA2LSB) {
+    /*if (s_ElfFile.header(). != ELFIO::ELFDATA2LSB) {
         std::cerr << "err: invalid encoding" << std::endl;
         return false;
-    }
+    }*/
 
     // Validate machine type
-    if (m_ElfFile.get_machine() != ELFIO::EM_X86_64) {
+    if (s_ElfFile.header().machine_type() != LIEF::ELF::ARCH::X86_64) {
         std::cerr << "err: invalid machine" << std::endl;
         return false;
     }
@@ -132,25 +113,15 @@ bool ElfInfo::ValidateELF() const {
     return true;
 }
 
-std::string ElfInfo::GetStubByName(const std::string &p_Prefix) const {
-    // Get the section count
-    const auto s_SectionCount = m_ElfFile.sections.size();
+std::string ElfInfo::GetStubByName(const std::string_view& p_Prefix) const {
+    for (auto& s_Section : GetElfFile().sections()) {
+        const auto s_SectionName = s_Section.name();
 
-    // Iterate each section
-    for (auto i = 0; i < s_SectionCount; ++i) {
-        const ELFIO::section* s_Section = m_ElfFile.sections[i];
-
-        // Get the section name
-        const auto s_SectionName = s_Section->get_name();
-
-        // Check if the section name starts with our prefix
         if (!s_SectionName.starts_with(p_Prefix))
             continue;
 
-        // Return the name after the prefix
         return s_SectionName.substr(p_Prefix.length());
     }
 
-    // No sections were found, return empty
     return "";
 }
