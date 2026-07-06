@@ -32,6 +32,7 @@
 
 void PrintHelp();
 bool ParseConfig(const argh::parser &p_ArgParser, Config& p_Config);
+void ParseInputLibraries(const Config& p_Config, std::vector<std::shared_ptr<ElfInfo>>& p_SharedObjectFiles);
 
 std::map<std::string, std::string> g_FunctionModuleMap;
 std::map<std::string, std::vector<std::string>> g_ModuleLibraryMap;
@@ -155,42 +156,25 @@ void PrintHelp() {
 
     std::cout << "\t-v, --verbose" << std::endl;
 }
-
-// TIP To <b>Run</b> code, press <shortcut actionId="Run"/> or click the <icon src="AllIcons.Actions.Execute"/> icon in the gutter.
-int main(int p_ArgCount, char* p_Args[])
-{
-    // Create a new command line parser
-    argh::parser cmdl;
-    cmdl.add_params({
-        "-i", "--input",
-        "-o", "--output",
-        "-l", "--library-path",
-        "-r", "--overrides-path",
-        "-t", "--type",
-        "-p", "--project-name",
-        "-h", "--help"
-    });
-
-    cmdl.parse(p_ArgCount, p_Args);
-    Config s_Config;
-
-    if (!ParseConfig(cmdl, s_Config)) {
-        return 0;
+void ParseInputLibraries(const Config& p_Config, std::vector<std::shared_ptr<ElfInfo>>& p_SharedObjectFiles) {
+    // Check to see if the input path is empty
+    if (p_Config.InputLibraryPath.empty()) {
+        std::cout << std::format("{}warn: The path '{}' contains no libraries.{}", KWARN, p_Config.InputLibraryPath, KNRM) << std::endl;
+        return;
     }
 
     // Load all of our shared libraries
-    auto s_SharedObjectFiles= LoadLibraries(std::filesystem::path(s_Config.InputLibraryPath));
+    const auto s_SharedObjectFiles= LoadLibraries(std::filesystem::path(p_Config.InputLibraryPath));
 
     // Check to see if there were no libraries loaded
     if (s_SharedObjectFiles.empty()) {
-
         // If the library path is not empty, display a warning
-        if (!s_Config.InputLibraryPath.empty())
-            std::cout << std::format("{}warn: The path '{}' contains no libraries.{}", KWARN, s_Config.InputLibraryPath, KNRM) << std::endl;
+        if (!p_Config.InputLibraryPath.empty())
+            std::cout << std::format("{}warn: The path '{}' contains no libraries.{}", KWARN, p_Config.InputLibraryPath, KNRM) << std::endl;
     }
     else {
-        // Parse all of the shared library files
-        for (auto& s_SharedLibraryInfo : s_SharedObjectFiles) {
+        // Parse all the shared library files
+        for (const auto& s_SharedLibraryInfo : s_SharedObjectFiles) {
             auto s_ModuleName = s_SharedLibraryInfo->GetModuleName();
             if (s_ModuleName.empty())
                 continue;
@@ -221,11 +205,42 @@ int main(int p_ArgCount, char* p_Args[])
 #if defined(CDEBUG)
     if (g_Verbose) {
         std::cout << "Module : Library Pairs" << std::endl;
-        for (auto& s_ElfInfo : s_SharedObjectFiles) {
+        for (const auto& s_ElfInfo : s_SharedObjectFiles) {
             std::cout << std::format("\t{} : {}", s_ElfInfo->GetModuleName(), s_ElfInfo->GetLibraryName()) << std::endl;
         }
     }
 #endif
+
+    // Set our output shared object files list
+    p_SharedObjectFiles = s_SharedObjectFiles;
+}
+
+// TIP To <b>Run</b> code, press <shortcut actionId="Run"/> or click the <icon src="AllIcons.Actions.Execute"/> icon in the gutter.
+int main(int p_ArgCount, char* p_Args[])
+{
+    // Create a new command line parser
+    argh::parser cmdl;
+    cmdl.add_params({
+        "-i", "--input",
+        "-o", "--output",
+        "-l", "--library-path",
+        "-r", "--overrides-path",
+        "-t", "--type",
+        "-p", "--project-name",
+        "-h", "--help"
+    });
+
+    cmdl.parse(p_ArgCount, p_Args);
+    Config s_Config;
+
+    // Parse the configuration file from the command line
+    if (!ParseConfig(cmdl, s_Config)) {
+        return 0;
+    }
+
+    // Parse input libraries
+    std::vector<std::shared_ptr<ElfInfo>> s_SharedObjectFiles;
+    ParseInputLibraries(s_Config, s_SharedObjectFiles);
 
     // Open our input elf for reading
     ElfInfo s_InputElfInfo(s_Config.InputFilePath);
@@ -257,9 +272,9 @@ int main(int p_ArgCount, char* p_Args[])
     }
 
     // Create some lambdas for use later
-    auto name_and_module_match = [](const std::shared_ptr<ModuleLibraryMapping> &p_Mapping, const std::string &p_SymbolName, const std::string &p_ModuleName) {
+    /*auto name_and_module_match = [](const std::shared_ptr<ModuleLibraryMapping> &p_Mapping, const std::string &p_SymbolName, const std::string &p_ModuleName) {
         return p_Mapping->GetModule() == p_ModuleName && p_Mapping->GetName() == p_SymbolName;
-    };
+    };*/
 
     // Create a new library mapping
     std::vector<std::shared_ptr<ModuleLibraryMapping>> s_ModuleLibraryMappings;
@@ -429,7 +444,7 @@ int main(int p_ArgCount, char* p_Args[])
     // GenerateDynamicLibraryTable(ref s_InputElf, s_ModuleOrder, s_SortedLibraryMappings, []);
 
     // Hold the final data
-    std::vector<uint8_t> s_FinalData;
+    std::vector<uint8_t> s_SceSpecialData;
 
     // Generate a new fingerprint
     auto s_Fingerprint = std::string("OPENORBIS-HOMEBREW-ROCKS"); // GenerateFingerprint();
@@ -439,6 +454,7 @@ int main(int p_ArgCount, char* p_Args[])
      * Fingerprint
      * Align 8
      * Dynstr
+     *  .prx list, library list, compiled file path, project name, nids
      * Align 8
      * DynSym
      * Align 8
@@ -454,9 +470,13 @@ int main(int p_ArgCount, char* p_Args[])
     // In BF4, this is 20 bytes + 4 zero's, then a null terminator
 
     // Add the fingerprint to our final dynamic library data
-    Utils::WriteToBuffer(s_FinalData, s_Fingerprint.data(), s_Fingerprint.size());
+    Utils::WriteToBuffer(s_SceSpecialData, s_Fingerprint.data(), s_Fingerprint.size());
 
-    Utils::Align(s_FinalData, 8);
+    // Align to 8 bytes
+    Utils::Align(s_SceSpecialData, 8);
+
+    // Save the start of the module list
+    const auto s_ModuleListStartOffset = s_SceSpecialData.size();
 
     // Hold module list data (each module name + .prx)
     std::vector<uint8_t> s_ModuleListData;
@@ -466,9 +486,6 @@ int main(int p_ArgCount, char* p_Args[])
     std::vector<uint8_t> s_LibraryListData;
     std::map<std::string, uint64_t> s_LibraryListOffsets;
 
-    // Hold NID data <nid>#<library id>#<module id>
-    std::vector<uint8_t> s_ImportIdData;
-
     // List of libraries in order
     std::vector<std::string> s_ParsedLibraryOrder;
 
@@ -477,9 +494,6 @@ int main(int p_ArgCount, char* p_Args[])
 
     // Track the DT_SCE_NEEDED_MODULE
     std::vector<LIEF::ELF::DynamicEntry> s_SceNeededModules;
-
-    // Save the start of the module list
-    const auto s_ModuleListStartOffset = s_FinalData.size();
 
     // Iterate each of the modules and create the table
     for (auto& s_ModuleNameWithoutExtension : s_ModuleOrder) {
@@ -525,114 +539,30 @@ int main(int p_ArgCount, char* p_Args[])
     }
 
     // A starting zero
-    s_FinalData.push_back(0);
+    s_SceSpecialData.push_back(0);
 
     // Add the module list data
-    Utils::WriteToBuffer(s_FinalData, s_ModuleListData.data(), s_ModuleListData.size());
+    Utils::WriteToBuffer(s_SceSpecialData, s_ModuleListData.data(), s_ModuleListData.size());
 
     // Add the library list data
-    auto s_LibraryListStartOffset = s_FinalData.size();
-    Utils::WriteToBuffer(s_FinalData, s_LibraryListData.data(), s_LibraryListData.size());
+    auto s_LibraryListStartOffset = s_SceSpecialData.size();
+    Utils::WriteToBuffer(s_SceSpecialData, s_LibraryListData.data(), s_LibraryListData.size());
 
     // Add the file path
-    auto s_FilePathStartOffset = s_FinalData.size();
-    Utils::WriteToBuffer(s_FinalData, s_Config.InputFilePath.data(), s_Config.InputFilePath.size());
-    s_FinalData.push_back(0);
+    auto s_FilePathStartOffset = s_SceSpecialData.size();
+    Utils::WriteToBuffer(s_SceSpecialData, s_Config.InputFilePath.data(), s_Config.InputFilePath.size());
+    s_SceSpecialData.push_back(0);
 
     // Add the project name
-    Utils::WriteToBuffer(s_FinalData, s_Config.ProjectName.data(), s_Config.ProjectName.size());
-    s_FinalData.push_back(0);
+    Utils::WriteToBuffer(s_SceSpecialData, s_Config.ProjectName.data(), s_Config.ProjectName.size());
+    s_SceSpecialData.push_back(0);
 
-#if defined(CDEBUG)
-    std::ofstream("dynlibdata_step1.bin", std::ios::binary).write(reinterpret_cast<const char*>(s_FinalData.data()), static_cast<std::streamsize>(s_FinalData.size()));
-    std::ofstream("moduletable.bin", std::ios::binary).write(reinterpret_cast<const char*>(s_ModuleListData.data()), static_cast<std::streamsize>(s_ModuleListData.size()));
-    std::ofstream("librarytable.bin", std::ios::binary).write(reinterpret_cast<const char*>(s_LibraryListData.data()), static_cast<std::streamsize>(s_LibraryListData.size()));
-#endif
+    // Hold NID data <nid>#<library id>#<module id>
+    std::vector<uint8_t> s_ImportIdData;
 
-    /*
-     *  Now we must enter .dynamic entries for all of the SCE stuff
-     *  DT_SCE_HASH = Pointer to SCE_HASH, 0xDF8 in my example
-     *  DT_SCE_STRTAB = starting zero of the moduletable (0x00 libkernel.prx libc.prx) 0x18 in my example
-     *  DT_SCE_STRSZ = Size of the string table, ending at last NID (0x00) | <- points there, 0x318 in my example
-     *  DT_SCE_SYMTAB = Start of symbol table (also STRTAB + STRSZ) | 0x318 in my example
-     *  DT_SCE_HASHSZ = Size of Hash, 0xD8 in my example
-     *  DT_SCE_SYMTABSZ = Size of Symbol table, 0x3F0
-     *  DT_SCE_PLTGOT = 0x8340
-     *  DT_SCE_JMPREL = 0x708
-     *  DT_SCE_PLTRELSZ = 0x238
-     *  DT_SCE_PLTREL = 0x7
-     *  DT_SCE_RELA = 0x9F0
-     *  DT_SCE_RELASZ = 0x408
-     *  DT_SCE_RELENT = 0x18
-     *  DT_SCE_SYMENT = 0x18
-     *  DT_SCE_NEEDED_MODULE  = 0x0001010100000018
-     *  DT_SCE_IMPORT_LIB = 0x0001000100000022
-     *  DT_SCE_IMPORT_LIB_ATTR = 0x0001000000000009
-     *  DT_SCE_FINGERPRINT = 0x0
-     *  DT_SCE_FILENAME = 0x27 (offset in the dynlib section)
-     *  DT_SCE_MODULE_INFO = 0x0000010100000073
-     *  DT_SCE_MODULE_ATTR = 0x0
-     */
-
-    // After the end of dynstr align by 8
-    Utils::Align(s_FinalData, 8);
-
-    // Get the sections count
-    const auto s_InputElfSectionsCount = s_InputElf.sections().size();
-
-    // TODO: Handle symbol table after the NIDs
-
-    std::vector<uint8_t> s_SymbolData;
-
-    // TODO: Add the no type entry
-    /*ELFIO::Elf64_Sym s_NoTypeSym = {
-        .st_name = 0,
-        .st_info = ELFIO::STB_LOCAL | ELFIO::STT_NOTYPE,
-        .st_other = 0,
-        .st_shndx = 0,
-        .st_value = 0,
-        .st_size = 0,
-    };
-
-    WriteToBuffer(s_SymbolData, &s_NoTypeSym, sizeof(s_NoTypeSym));
-
-    // Add section entry
-    ELFIO::Elf64_Sym s_SectionEntrySym = {
-        .st_name = 0,
-        .st_info = ELFIO::STT_SECTION,
-        .st_other = 0,
-        .st_shndx = 0,
-        .st_value = 0,
-        .st_size = 0,
-    };
-    WriteToBuffer(s_SymbolData, &s_SectionEntrySym, sizeof(s_SectionEntrySym));*/
-
-    // Add external symbol entries
-    /*for (auto s_InputSectionIndex = 0; s_InputSectionIndex < s_InputElfSectionsCount; s_InputSectionIndex++) {
-        ELFIO::section* s_InputSection = s_InputElf.sections[s_InputSectionIndex];
-
-        // Filter out anything that is not SHT_DYNAMIC with the name .dynamic
-        if (s_InputSection->get_type() != ELFIO::SHT_DYNAMIC ||
-            s_InputSection->get_name() != ".dynamic")
-            continue;
-
-        // Use ELFIO's accessor
-        ELFIO::dynamic_section_accessor s_Dynamic(s_InputElf, s_InputSection);
-
-        const auto s_SymbolCount = s_Dynamic.get_entries_num();
-        for (auto s_SymbolIndex = 0; s_SymbolIndex < s_SymbolCount; s_SymbolIndex++) {
-            ELFIO::Elf_Xword s_Tag = 0;
-            ELFIO::Elf_Xword s_Value = 0;
-            std::string s_String;
-
-            if (!s_Dynamic.get_entry(s_SymbolIndex, s_Tag, s_Value, s_String))
-                continue;
-        }
-    }*/
-
-#if defined(CDEBUG)
-    std::ofstream("symboldata.bin", std::ios::binary).write(reinterpret_cast<const char*>(s_SymbolData.data()), static_cast<std::streamsize>(s_SymbolData.size()));
-#endif
+    // TODO: BUG: There is an issue where _init_env shows up twice, even though it's only there once
+    // There's something broken in the logic below.
+    // You may just want to re-write it cleanly
 
     // Iterate each of the symbol mappings and handle overrides
     for (const auto& s_Mapping : s_SortedLibraryMappings) {
@@ -700,20 +630,15 @@ int main(int p_ArgCount, char* p_Args[])
         };
 
         // TODO: Fix this shit
-        /*ELFIO::Elf64_Dyn s_SceNeededModule =
-        {
-            .d_tag = DT_SCE_NEEDED_MODULE, // DT_SCE_NEEDED_MODULE
-            .d_un ={
-                .d_val = s_ModuleInfo.Value
-            }
-        };
+        LIEF::ELF::DynamicEntry s_SceNeededModule;
+        s_SceNeededModule.tag(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_NEEDED_MODULE));
+        s_SceNeededModule.value(s_ModuleInfo.Value);
 
-        s_SceNeededModules[0].tag();
-
-        if (std::ranges::find_if(s_SceNeededModules, [&](const LIEF::ELF::DynamicEntry& p_Dyn) {
+        if (std::ranges::find_if(s_SceNeededModules, [&](const auto& p_Dyn) {
             return p_Dyn.tag() == s_SceNeededModule.tag() && p_Dyn.value() == s_SceNeededModule.value();
         }) == s_SceNeededModules.end())
             s_SceNeededModules.push_back(s_SceNeededModule);
+
 
         // Create a new library info (which will fit inside d_ptr)
         SceLibraryInfo s_LibraryInfo =
@@ -723,14 +648,9 @@ int main(int p_ArgCount, char* p_Args[])
             .Id = static_cast<uint16_t>(s_LibraryIndex + 1)
         };
 
-        // Create a new sce import library
-        ELFIO::Elf64_Dyn s_SceImportLib =
-            {
-            .d_tag = DT_SCE_IMPORT_LIB, // DT_SCE_IMPORT_LIB
-            .d_un ={
-                .d_val = s_LibraryInfo.Value
-            }
-        };
+        LIEF::ELF::DynamicEntry s_SceImportLib;
+        s_SceImportLib.tag(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_IMPORT_LIB));
+        s_SceImportLib.value(s_LibraryInfo.Value);
 
         SceLibAttribute s_SceImportLibAttribute =
             {
@@ -739,22 +659,113 @@ int main(int p_ArgCount, char* p_Args[])
             .Id = static_cast<uint16_t>(s_LibraryIndex + 1)
         };
 
-        ELFIO::Elf64_Dyn s_SceImportLibAttr = {
-            .d_tag = DT_SCE_IMPORT_LIB_ATTR, // DT_SCE_IMPORT_LIB_ATTR
-            .d_un = {
-                .d_val = s_SceImportLibAttribute.Value
-            }
-        };
+        LIEF::ELF::DynamicEntry s_SceImportLibAttr;
+        s_SceImportLibAttr.tag(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_IMPORT_LIB_ATTR));
+        s_SceImportLibAttr.value(s_SceImportLibAttribute.Value);
 
         s_SceImportEntries.push_back(s_SceImportLib);
-        s_SceImportEntries.push_back(s_SceImportLibAttr);*/
+        s_SceImportEntries.push_back(s_SceImportLibAttr);
     }
 
-    // Add our nid table
-    Utils::WriteToBuffer(s_FinalData, s_ImportIdData.data(), s_ImportIdData.size());
+    // Write our nid table
+    Utils::WriteToBuffer(s_SceSpecialData, s_ImportIdData.data(), s_ImportIdData.size());
+
+#if defined(CDEBUG)
+    std::ofstream("dynlibdata_step1.bin", std::ios::binary).write(reinterpret_cast<const char*>(s_SceSpecialData.data()), static_cast<std::streamsize>(s_SceSpecialData.size()));
+    std::ofstream("moduletable.bin", std::ios::binary).write(reinterpret_cast<const char*>(s_ModuleListData.data()), static_cast<std::streamsize>(s_ModuleListData.size()));
+    std::ofstream("librarytable.bin", std::ios::binary).write(reinterpret_cast<const char*>(s_LibraryListData.data()), static_cast<std::streamsize>(s_LibraryListData.size()));
+    std::ofstream("importids.bin", std::ios::binary).write(reinterpret_cast<const char*>(s_ImportIdData.data()), static_cast<std::streamsize>(s_ImportIdData.size()));
+#endif
+
+    // After the end of dynstr align by 8
+    Utils::Align(s_SceSpecialData, 8);
+
+    /*
+     *  Now we must enter .dynamic entries for all of the SCE stuff
+     *  DT_SCE_HASH = Pointer to SCE_HASH, 0xDF8 in my example
+     *  DT_SCE_STRTAB = starting zero of the moduletable (0x00 libkernel.prx libc.prx) 0x18 in my example
+     *  DT_SCE_STRSZ = Size of the string table, ending at last NID (0x00) | <- points there, 0x318 in my example
+     *  DT_SCE_SYMTAB = Start of symbol table (also STRTAB + STRSZ) | 0x318 in my example
+     *  DT_SCE_HASHSZ = Size of Hash, 0xD8 in my example
+     *  DT_SCE_SYMTABSZ = Size of Symbol table, 0x3F0
+     *  DT_SCE_PLTGOT = 0x8340
+     *  DT_SCE_JMPREL = 0x708
+     *  DT_SCE_PLTRELSZ = 0x238
+     *  DT_SCE_PLTREL = 0x7
+     *  DT_SCE_RELA = 0x9F0
+     *  DT_SCE_RELASZ = 0x408
+     *  DT_SCE_RELENT = 0x18
+     *  DT_SCE_SYMENT = 0x18
+     *  DT_SCE_NEEDED_MODULE  = 0x0001010100000018
+     *  DT_SCE_IMPORT_LIB = 0x0001000100000022
+     *  DT_SCE_IMPORT_LIB_ATTR = 0x0001000000000009
+     *  DT_SCE_FINGERPRINT = 0x0
+     *  DT_SCE_FILENAME = 0x27 (offset in the dynlib section)
+     *  DT_SCE_MODULE_INFO = 0x0000010100000073
+     *  DT_SCE_MODULE_ATTR = 0x0
+     */
+
+    // Get the sections count
+    const auto s_InputElfSectionsCount = s_InputElf.sections().size();
+
+    // TODO: Handle symbol table after the NIDs
+
+    std::vector<uint8_t> s_SymbolData;
+
+    // TODO: Add the no type entry
+    /*ELFIO::Elf64_Sym s_NoTypeSym = {
+        .st_name = 0,
+        .st_info = ELFIO::STB_LOCAL | ELFIO::STT_NOTYPE,
+        .st_other = 0,
+        .st_shndx = 0,
+        .st_value = 0,
+        .st_size = 0,
+    };
+
+    WriteToBuffer(s_SymbolData, &s_NoTypeSym, sizeof(s_NoTypeSym));
+
+    // Add section entry
+    ELFIO::Elf64_Sym s_SectionEntrySym = {
+        .st_name = 0,
+        .st_info = ELFIO::STT_SECTION,
+        .st_other = 0,
+        .st_shndx = 0,
+        .st_value = 0,
+        .st_size = 0,
+    };
+    WriteToBuffer(s_SymbolData, &s_SectionEntrySym, sizeof(s_SectionEntrySym));*/
+
+    // Add external symbol entries
+    /*for (auto s_InputSectionIndex = 0; s_InputSectionIndex < s_InputElfSectionsCount; s_InputSectionIndex++) {
+        ELFIO::section* s_InputSection = s_InputElf.sections[s_InputSectionIndex];
+
+        // Filter out anything that is not SHT_DYNAMIC with the name .dynamic
+        if (s_InputSection->get_type() != ELFIO::SHT_DYNAMIC ||
+            s_InputSection->get_name() != ".dynamic")
+            continue;
+
+        // Use ELFIO's accessor
+        ELFIO::dynamic_section_accessor s_Dynamic(s_InputElf, s_InputSection);
+
+        const auto s_SymbolCount = s_Dynamic.get_entries_num();
+        for (auto s_SymbolIndex = 0; s_SymbolIndex < s_SymbolCount; s_SymbolIndex++) {
+            ELFIO::Elf_Xword s_Tag = 0;
+            ELFIO::Elf_Xword s_Value = 0;
+            std::string s_String;
+
+            if (!s_Dynamic.get_entry(s_SymbolIndex, s_Tag, s_Value, s_String))
+                continue;
+        }
+    }*/
+
+#if defined(CDEBUG)
+    std::ofstream("symboldata.bin", std::ios::binary).write(reinterpret_cast<const char*>(s_SymbolData.data()), static_cast<std::streamsize>(s_SymbolData.size()));
+#endif
+
+
 
     // Add the Dynamic Symbols
-    Utils::WriteToBuffer(s_FinalData, s_SymbolData.data(), s_SymbolData.size());
+    Utils::WriteToBuffer(s_SceSpecialData, s_SymbolData.data(), s_SymbolData.size());
 
     // Handle the DT_SCE_* entries
     LIEF::ELF::DynamicEntry s_SceStrTabEntry(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_STRTAB), s_ModuleListStartOffset);
@@ -782,7 +793,7 @@ int main(int p_ArgCount, char* p_Args[])
 
 #if defined(CDEBUG)
     std::ofstream("importiddata.bin", std::ios::binary).write(reinterpret_cast<const char*>(s_ImportIdData.data()), static_cast<std::streamsize>(s_ImportIdData.size()));
-    std::ofstream("dynlibdata.bin", std::ios::binary).write(reinterpret_cast<const char*>(s_FinalData.data()), static_cast<std::streamsize>(s_FinalData.size()));
+    std::ofstream("dynlibdata.bin", std::ios::binary).write(reinterpret_cast<const char*>(s_SceSpecialData.data()), static_cast<std::streamsize>(s_SceSpecialData.size()));
 #endif
 
 

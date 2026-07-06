@@ -22,13 +22,8 @@ std::vector<std::string> ElfInfo::GetNeededLibraries() const {
 
     // Iterate all of the dynamic entries
     for (const LIEF::ELF::DynamicEntry& s_Entry : GetElfFile().dynamic_entries()) {
-
-        // Get the tag of the dynamic entry
-        auto s_Tag = s_Entry.tag();
-        // auto s_Value = s_Entry.value();
-
         // We only want the needed dynamic tags
-        if (s_Tag != LIEF::ELF::DynamicEntry::TAG::NEEDED)
+        if (const auto s_Tag = s_Entry.tag(); s_Tag != LIEF::ELF::DynamicEntry::TAG::NEEDED)
             continue;
 
         // Get the library name
