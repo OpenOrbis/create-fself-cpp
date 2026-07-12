@@ -20,14 +20,14 @@ std::vector<std::string> ElfInfo::GetNeededLibraries() const {
     // Hold our list of needed libraries
     std::vector<std::string> s_NeededLibraries;
 
-    // Iterate all of the dynamic entries
+    // Iterate all the dynamic entries
     for (const LIEF::ELF::DynamicEntry& s_Entry : GetElfFile().dynamic_entries()) {
         // We only want the needed dynamic tags
         if (const auto s_Tag = s_Entry.tag(); s_Tag != LIEF::ELF::DynamicEntry::TAG::NEEDED)
             continue;
 
         // Get the library name
-        const auto& s_Library = static_cast<const LIEF::ELF::DynamicEntryLibrary&>(s_Entry);
+        const auto& s_Library = dynamic_cast<const LIEF::ELF::DynamicEntryLibrary&>(s_Entry);
         std::string s_String = s_Library.name();
 
         // Strip the .so from the library name
@@ -44,6 +44,9 @@ std::vector<std::string> ElfInfo::GetFunctions() const {
     std::vector<std::string> s_FunctionNames;
 
     for (const LIEF::Function& s_Function : GetElfFile().functions()) {
+        if (s_Function.flags() != LIEF::Function::FLAGS::IMPORTED)
+            continue;
+
         s_FunctionNames.push_back(s_Function.name());
     }
 

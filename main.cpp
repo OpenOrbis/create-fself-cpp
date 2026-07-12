@@ -271,6 +271,11 @@ int main(int p_ArgCount, char* p_Args[])
             s_FilteredSharedLibraries.emplace_back(s_SharedObjectInfo);
     }
 
+    // Now we have an entire list of MODULES that contain our required library name
+    // This list may not contain the function we need in said module
+    // An example of this is having 2 libc's, libc.so and libc_setjmp.so
+    // Only one of them contains the actual function that we are looking for so we would need to filter down more
+
     // Create some lambdas for use later
     /*auto name_and_module_match = [](const std::shared_ptr<ModuleLibraryMapping> &p_Mapping, const std::string &p_SymbolName, const std::string &p_ModuleName) {
         return p_Mapping->GetModule() == p_ModuleName && p_Mapping->GetName() == p_SymbolName;
@@ -284,82 +289,61 @@ int main(int p_ArgCount, char* p_Args[])
 
     // For each of our functions names in the input elf
     for (auto& s_ImportSymbol : s_InputElfFunctions) {
-        // Iterate through each of our filtered shared libraries (.so)
+
+        // Collect every (module, library) that actually defines this symbol before
+        // committing to a mapping. A symbol name alone doesn't guarantee a single
+        // module owns it (e.g. it may be re-declared across libc.so and
+        // libc_setjmp.so, or genuinely exported by more than one module), so we can't
+        // safely create a mapping the moment we see the first textual match.
+        std::vector<std::shared_ptr<ElfInfo>> s_MatchingLibraries;
+
         for (auto& s_SharedElfInfo : s_FilteredSharedLibraries) {
+            // Functions
+            const auto s_SharedObjectFunctionSymbols = s_SharedElfInfo->GetFunctions();
+            if (std::ranges::find(s_SharedObjectFunctionSymbols, s_ImportSymbol) != s_SharedObjectFunctionSymbols.end())
+                s_MatchingLibraries.emplace_back(s_SharedElfInfo);
 
-            // Get the functions in the shared library
-            auto s_SharedObjectFunctionSymbols = s_SharedElfInfo->GetFunctions();
-
-            // Iterate through all functions in the shared library
-            for (auto& s_SharedObjectSymbol : s_SharedObjectFunctionSymbols) {
-
-                // Check to see if the imported function exists in this shared library
-                if (s_ImportSymbol != s_SharedObjectSymbol)
-                    continue;
-
-                if (g_Verbose)
-                    std::cout << std::format("{}info: found {} in Module: ({}) Library ({}).{}", KINFO, s_ImportSymbol, s_SharedElfInfo->GetModuleName(), s_SharedElfInfo->GetLibraryName(), KNRM) << std::endl;
-
-                // Attempt to get a mapping (if it exists)
-                auto s_MappingIt = std::ranges::find_if(s_ModuleLibraryMappings, [&](const std::shared_ptr<ModuleLibraryMapping> &p_Mapping) {
-                    return p_Mapping->GetModule() == s_SharedElfInfo->GetModuleName() && p_Mapping->GetName() == s_SharedObjectSymbol;
-                });
-
-                // If no mapping exists, create a new one
-                if (s_MappingIt == s_ModuleLibraryMappings.end()) {
-
-                    // Create the new mapping
-                    auto s_Mapping = std::make_shared<ModuleLibraryMapping>(s_ImportSymbol, s_SharedElfInfo->GetModuleName());
-
-                    // Add this shared library to the list of options
-                    s_Mapping->GetLibraries().emplace_back(s_SharedElfInfo);
-
-                    // Add the mapping to our tracked mappings
-                    s_ModuleLibraryMappings.emplace_back(std::move(s_Mapping));
-                } else {
-                    auto s_Mapping = *s_MappingIt;
-
-                    // If the mapping exists, just add this to the library
-                    s_Mapping->GetLibraries().emplace_back(s_SharedElfInfo);
-                }
-            }
-
-
-            // For data/objects, we do the same thing
-            auto s_SharedObjectObjectSymbols = s_SharedElfInfo->GetObjects();
-
-            for (const auto& s_SharedObjectSymbol : s_SharedObjectObjectSymbols) {
-                // Skip anything that isn't the symbol we are looking for
-                if (s_ImportSymbol != s_SharedObjectSymbol)
-                    continue;
-
-                if (g_Verbose)
-                    std::cout << std::format("{}info: found ({}) in Module ({}) Library ({}).{}", KINFO, s_ImportSymbol, s_SharedElfInfo->GetModuleName(), s_SharedElfInfo->GetLibraryName(), KNRM) << std::endl;
-
-                // Attempt to get a mapping (if it exists)
-                auto s_MappingIt = std::ranges::find_if(s_ModuleLibraryMappings, [&](const std::shared_ptr<ModuleLibraryMapping> &p_Mapping) {
-                    return p_Mapping->GetModule() == s_SharedElfInfo->GetModuleName() && p_Mapping->GetName() == s_SharedObjectSymbol;
-                });
-
-                // If no mapping exists, create a new one
-                if (s_MappingIt == s_ModuleLibraryMappings.end()) {
-
-                    // Create the new mapping
-                    auto s_Mapping = std::make_shared<ModuleLibraryMapping>(s_ImportSymbol, s_SharedElfInfo->GetModuleName());
-
-                    // Add this shared library to the list of options
-                    s_Mapping->GetLibraries().emplace_back(s_SharedElfInfo);
-
-                    // Add the mapping to our tracked mappings
-                    s_ModuleLibraryMappings.emplace_back(std::move(s_Mapping));
-                } else {
-                    auto s_Mapping = *s_MappingIt;
-
-                    // If the mapping exists, just add this to the library
-                    s_Mapping->GetLibraries().emplace_back(s_SharedElfInfo);
-                }
-            }
+            // Data/objects
+            const auto s_SharedObjectObjectSymbols = s_SharedElfInfo->GetObjects();
+            if (std::ranges::find(s_SharedObjectObjectSymbols, s_ImportSymbol) != s_SharedObjectObjectSymbols.end())
+                s_MatchingLibraries.emplace_back(s_SharedElfInfo);
         }
+
+        if (s_MatchingLibraries.empty())
+            continue;
+
+        // Determine how many distinct modules claim this symbol
+        std::vector<std::string> s_CandidateModules;
+        for (const auto& s_Lib : s_MatchingLibraries) {
+            const auto s_ModuleName = s_Lib->GetModuleName();
+            if (!std::ranges::contains(s_CandidateModules, s_ModuleName))
+                s_CandidateModules.emplace_back(s_ModuleName);
+        }
+
+        if (s_CandidateModules.size() > 1) {
+            std::cout << std::format("{}warn: {} is defined in {} different modules, using '{}'.{}",
+                KWARN, s_ImportSymbol, s_CandidateModules.size(), s_CandidateModules.front(), KNRM) << std::endl;
+        }
+
+        // Pick the first module that claims this symbol as the canonical one; only
+        // libraries belonging to that module become candidates for the mapping.
+        // TODO: this is a first-found heuristic - revisit once overrides (see -r/--overrides-path) are honored.
+        const auto& s_ChosenModule = s_CandidateModules.front();
+
+        auto s_Mapping = std::make_shared<ModuleLibraryMapping>(s_ImportSymbol, s_ChosenModule);
+        for (const auto& s_Lib : s_MatchingLibraries) {
+            if (s_Lib->GetModuleName() != s_ChosenModule)
+                continue;
+
+            if (g_Verbose)
+                std::cout << std::format("{}info: found {} in Module: ({}) Library ({}).{}", KINFO, s_ImportSymbol, s_Lib->GetModuleName(), s_Lib->GetLibraryName(), KNRM) << std::endl;
+
+            s_Mapping->GetLibraries().emplace_back(s_Lib);
+        }
+
+        // Exactly one mapping is ever created per unique import symbol, so there is no
+        // way for the same symbol to appear twice in s_ModuleLibraryMappings.
+        s_ModuleLibraryMappings.emplace_back(std::move(s_Mapping));
     }
 
     // Before we start generating, we want to do some basic sanity checks
