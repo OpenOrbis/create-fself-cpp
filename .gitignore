@@ -6,3 +6,5 @@
 
 /deps/LIEF/
 
+/build/**
+/.idea/**

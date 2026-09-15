@@ -3,6 +3,7 @@
 #include <format>
 #include <map>
 #include <random>
+#include <regex>
 #include <openssl/sha.h>
 #include <argh/argh.h>
 #include <LIEF/LIEF.hpp> // #include <LIEF/LIEF.hpp> // https://lief.re/doc/latest/formats/elf/index.html
@@ -141,6 +142,35 @@ bool ParseConfig(const argh::parser &p_ArgParser, Config& p_Config) {
 
     return true;
 }
+
+/**
+ * Check if the specified section is an OpenOrbis stub section
+ *
+ * @param p_Section The LIEF ELF section to be checked
+ * @return True if OpenOrbis stub section, False otherwise
+ */
+static bool IsStubSection(const LIEF::ELF::Section* p_Section) {
+    static std::regex s_StubRegex(R"(^\.openorbis\.(f|v)stubs\.)");
+
+    if (p_Section == nullptr)
+        return false;
+
+    return std::regex_search(p_Section->name(), s_StubRegex);
+}
+
+/**
+ * Checks if the specified symbol lives in an OpenOrbis section
+ *
+ * @param p_Symbol LIEF ELF Symbol to be checked
+ * @return True if OpenOrbis stub symbol, false otherwise
+ */
+static bool IsStubSymbol(const LIEF::ELF::Symbol& p_Symbol) {
+    if (!p_Symbol.section())
+        return false;
+
+    return IsStubSection(p_Symbol.section());
+}
+
 void PrintHelp() {
     std::cout << "create_fself_cpp by OpenOrbis" << std::endl;
     std::cout << "Developed By: kiwidog (https://github.com/kiwidoggie)" << std::endl;
@@ -252,16 +282,26 @@ int main(int p_ArgCount, char* p_Args[])
         return -7;
     }
 
+    // Maybe we should do this completely different
+    for (const LIEF::ELF::Symbol& s_InputElfSymbol : s_InputElf.symbols()) {
+        // Check to see if the required symbol is a stub symbol
+        if (!IsStubSymbol(s_InputElfSymbol))
+            continue;
+
+        std::cout << std::format("{} Symbol: ({}) ({}) Local: {} Sh: {} Function: {} Variable: {}.{}",
+            KINFO, s_InputElfSymbol.name(), s_InputElfSymbol.demangled_name(), s_InputElfSymbol.is_local(), s_InputElfSymbol.shndx(), s_InputElfSymbol.is_function(), s_InputElfSymbol.is_variable(), KNRM) << std::endl;
+    }
+
     auto s_NeededLibraries = s_InputElfInfo.GetNeededLibraries(); // Gets the list of the library minus the .so extension
     std::vector<std::string> s_FilteredNeededLibraries;
 
     // Since we only have library names, we have to figure out which modules they are in
 
     // Restrict our search list
-    std::vector<std::shared_ptr<ElfInfo>> s_FilteredSharedLibraries;
+    /*std::vector<std::shared_ptr<ElfInfo>> s_FilteredSharedLibraries;
     for (const auto& s_SharedObjectInfo : s_SharedObjectFiles) {
         // Get the module name
-        const auto s_ModuleName = s_SharedObjectInfo->GetModuleName();
+        const auto s_ModuleName = s_SharedObjectInfo->GetModuleName(); // TODO: Should this be library name?
         if (s_ModuleName.empty()) {
             std::cerr << std::format("{}err: shared object file: ({}) does not have a module name.{}", KERROR, s_SharedObjectInfo->GetFileLocation(), KNRM) << std::endl;
             continue;
@@ -269,7 +309,7 @@ int main(int p_ArgCount, char* p_Args[])
 
         if (std::ranges::find(s_NeededLibraries, s_ModuleName) != s_NeededLibraries.end())
             s_FilteredSharedLibraries.emplace_back(s_SharedObjectInfo);
-    }
+    }*/
 
     // Now we have an entire list of MODULES that contain our required library name
     // This list may not contain the function we need in said module
@@ -282,13 +322,13 @@ int main(int p_ArgCount, char* p_Args[])
     };*/
 
     // Create a new library mapping
-    std::vector<std::shared_ptr<ModuleLibraryMapping>> s_ModuleLibraryMappings;
+    /*std::vector<std::shared_ptr<ModuleLibraryMapping>> s_ModuleLibraryMappings;
 
     // Iterate all functions that are in the input elf
-    auto s_InputElfFunctions = s_InputElfInfo.GetFunctions();
+    auto s_InputElfImportedFunctions = s_InputElfInfo.GetImportedFunctions();
 
     // For each of our functions names in the input elf
-    for (auto& s_ImportSymbol : s_InputElfFunctions) {
+    for (const auto& s_ImportSymbol : s_InputElfImportedFunctions) {
 
         // Collect every (module, library) that actually defines this symbol before
         // committing to a mapping. A symbol name alone doesn't guarantee a single
@@ -297,16 +337,16 @@ int main(int p_ArgCount, char* p_Args[])
         // safely create a mapping the moment we see the first textual match.
         std::vector<std::shared_ptr<ElfInfo>> s_MatchingLibraries;
 
-        for (auto& s_SharedElfInfo : s_FilteredSharedLibraries) {
+        for (auto& s_FilteredSharedLibrary : s_FilteredSharedLibraries) {
             // Functions
-            const auto s_SharedObjectFunctionSymbols = s_SharedElfInfo->GetFunctions();
-            if (std::ranges::find(s_SharedObjectFunctionSymbols, s_ImportSymbol) != s_SharedObjectFunctionSymbols.end())
-                s_MatchingLibraries.emplace_back(s_SharedElfInfo);
+            const auto s_ModuleExportedFunctions = s_FilteredSharedLibrary->GetExportedFunctions();
+            if (std::ranges::find(s_ModuleExportedFunctions, s_ImportSymbol) != s_ModuleExportedFunctions.end())
+                s_MatchingLibraries.emplace_back(s_FilteredSharedLibrary);
 
             // Data/objects
-            const auto s_SharedObjectObjectSymbols = s_SharedElfInfo->GetObjects();
+            const auto s_SharedObjectObjectSymbols = s_FilteredSharedLibrary->GetExportedObjects();
             if (std::ranges::find(s_SharedObjectObjectSymbols, s_ImportSymbol) != s_SharedObjectObjectSymbols.end())
-                s_MatchingLibraries.emplace_back(s_SharedElfInfo);
+                s_MatchingLibraries.emplace_back(s_FilteredSharedLibrary);
         }
 
         if (s_MatchingLibraries.empty())
@@ -426,7 +466,10 @@ int main(int p_ArgCount, char* p_Args[])
     }
 
     // GenerateDynamicLibraryTable(ref s_InputElf, s_ModuleOrder, s_SortedLibraryMappings, []);
+*/
+    for (const auto& s_ImportedFunction : s_InputElfInfo.GetImportedFunctions()) {
 
+    }
     // Hold the final data
     std::vector<uint8_t> s_SceSpecialData;
 
@@ -435,8 +478,8 @@ int main(int p_ArgCount, char* p_Args[])
 
     /*
      *dynlibdata based on elfs
-     * Fingerprint
-     * Align 8
+     * Fingerprint (done)
+     * Align 8 (done)
      * Dynstr
      *  .prx list, library list, compiled file path, project name, nids
      * Align 8
@@ -478,7 +521,7 @@ int main(int p_ArgCount, char* p_Args[])
 
     // Track the DT_SCE_NEEDED_MODULE
     std::vector<LIEF::ELF::DynamicEntry> s_SceNeededModules;
-
+/*
     // Iterate each of the modules and create the table
     for (auto& s_ModuleNameWithoutExtension : s_ModuleOrder) {
         auto s_ModuleNameWithExtension = s_ModuleNameWithoutExtension + ".prx";
@@ -774,12 +817,12 @@ int main(int p_ArgCount, char* p_Args[])
     LIEF::ELF::DynamicEntry s_SceFileNameEntry(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_FILENAME), 0);
 
     LIEF::ELF::DynamicEntry s_SceFingerprintEntry(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_FINGERPRINT), 0);
-
+/*
 #if defined(CDEBUG)
     std::ofstream("importiddata.bin", std::ios::binary).write(reinterpret_cast<const char*>(s_ImportIdData.data()), static_cast<std::streamsize>(s_ImportIdData.size()));
     std::ofstream("dynlibdata.bin", std::ios::binary).write(reinterpret_cast<const char*>(s_SceSpecialData.data()), static_cast<std::streamsize>(s_SceSpecialData.size()));
 #endif
-
+*/
 
     // TODO: Iterate all sections
     /*

@@ -40,7 +40,7 @@ std::vector<std::string> ElfInfo::GetNeededLibraries() const {
     return s_NeededLibraries;
 }
 
-std::vector<std::string> ElfInfo::GetFunctions() const {
+std::vector<std::string> ElfInfo::GetImportedFunctions() const {
     std::vector<std::string> s_FunctionNames;
 
     for (const LIEF::Function& s_Function : GetElfFile().functions()) {
@@ -53,7 +53,49 @@ std::vector<std::string> ElfInfo::GetFunctions() const {
     return s_FunctionNames;
 }
 
-std::vector<std::string> ElfInfo::GetObjects() const {
+std::vector<std::string> ElfInfo::GetExportedFunctions() const {
+    std::vector<std::string> s_FunctionNames;
+
+    for (const LIEF::Function& s_Function : GetElfFile().functions()) {
+        if (s_Function.flags() != LIEF::Function::FLAGS::EXPORTED)
+            continue;
+
+        s_FunctionNames.push_back(s_Function.name());
+    }
+
+    return s_FunctionNames;
+}
+
+std::vector<std::string> ElfInfo::GetExportedObjects() const {
+    // ELF Files have 2 separate symbol tables and STT_OBJECT symbols can be in one, another, or both
+    std::vector<std::string> s_ObjectNames;
+
+    // Iterate through dynamic symbols and look for objects
+    for (const LIEF::ELF::Symbol& s_Symbol : GetElfFile().dynamic_symbols()) {
+        if (s_Symbol.type() == LIEF::ELF::Symbol::TYPE::OBJECT) {
+            // We only care about imported symbols
+            if (!s_Symbol.is_exported())
+                continue;
+
+            s_ObjectNames.push_back(s_Symbol.name());
+        }
+    }
+
+    // Iterate through static symbols and look for objects
+    for (const LIEF::ELF::Symbol& s_Symbol : GetElfFile().symtab_symbols()) {
+        if (s_Symbol.type() == LIEF::ELF::Symbol::TYPE::OBJECT) {
+            // We only care about imported symbols
+            if (!s_Symbol.is_exported())
+                continue;
+
+            s_ObjectNames.push_back(s_Symbol.name());
+        }
+    }
+
+    return s_ObjectNames;
+}
+
+std::vector<std::string> ElfInfo::GetImportedObjects() const {
     // ELF Files have 2 separate symbol tables and STT_OBJECT symbols can be in one, another, or both
     std::vector<std::string> s_ObjectNames;
 

@@ -36,8 +36,12 @@ public:
     [[nodiscard]] std::string GetModuleName() const;
     [[nodiscard]] std::string GetFileLocation() const;
     [[nodiscard]] std::vector<std::string> GetNeededLibraries() const;
-    [[nodiscard]] std::vector<std::string> GetFunctions() const;
-    [[nodiscard]] std::vector<std::string> GetObjects() const;
+    [[nodiscard]] std::vector<std::string> GetImportedFunctions() const;
+    [[nodiscard]] std::vector<std::string> GetExportedFunctions() const;
+    [[nodiscard]] std::vector<std::string> GetExportedObjects() const;
+
+    [[nodiscard]] std::vector<std::string> GetImportedObjects() const;
+
     [[nodiscard]] LIEF::ELF::Binary& GetElfFile() const;
     [[nodiscard]] bool ValidateELF() const;
 

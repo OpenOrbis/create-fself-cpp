@@ -21,7 +21,7 @@ set(LIEF_EXAMPLES OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(
         LIEF
         GIT_REPOSITORY https://github.com/lief-project/LIEF.git
-        GIT_TAG 0.17.6
+        GIT_TAG 1.0.0
         SOURCE_DIR ${PROJECT_SOURCE_DIR}/deps/LIEF
 )
 FetchContent_MakeAvailable(LIEF)
@@ -33,3 +33,5 @@ add_executable(create_fself_cpp
 )
 
 target_link_libraries(create_fself_cpp OpenSSL::Crypto LIEF::LIEF)
+
+add_subdirectory(stub_sample)
