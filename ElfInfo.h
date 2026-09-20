@@ -20,8 +20,7 @@ private:
     std::filesystem::path m_FilePath;
     std::unique_ptr<LIEF::ELF::Binary> m_ElfFile;
 
-    // SLOP: Memoizes GetNidForSymbol() lookups - it's called once per matched import during
-    // module/library resolution, and re-scanning symtab_symbols() each time is wasteful.
+    // SLOP: Memoizes GetNidForSymbol() - avoids re-scanning symtab_symbols() per lookup.
     mutable std::unordered_map<std::string, std::optional<std::string>> m_NidCache;
 
 public:
@@ -49,9 +48,9 @@ public:
     [[nodiscard]] std::vector<std::string> GetImportedObjects() const;
 
     /**
-     * Looks up a stub symbol by name (must live in an .openorbis.fstubs.* section) and reads its
-     * NID out of the raw section content at the symbol's value - the NID is stored as a literal
-     * null-terminated string there, not computed.
+     * SLOP: Looks up a stub symbol by name (must live in an .openorbis.fstubs.* section) and
+     * reads its NID out of the raw section content at the symbol's value - the NID is stored as
+     * a literal null-terminated string there, not computed.
      *
      * @param p_Name The stub symbol name to look up (e.g. "sceKernelOpen")
      * @return The NID string if found, std::nullopt otherwise

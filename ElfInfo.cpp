@@ -56,10 +56,8 @@ std::vector<std::string> ElfInfo::GetImportedFunctions() const {
 }
 
 std::vector<std::string> ElfInfo::GetExportedFunctions() const {
-    // SLOP: Stub .so files (produced by stool) have no .dynsym and their stub symbols are zero-size
-    // labels with no real code, so LIEF's .functions()/exported_functions() heuristics (which
-    // rely on disassembly/CFG recovery and dynamic-linking metadata) don't apply here - every
-    // qualifying symtab symbol living in an .openorbis.fstubs.* section is an export by definition.
+    // SLOP: Stub .so files have no .dynsym and no real code, so LIEF's .functions() heuristics
+    // don't apply - any qualifying symtab symbol in an .openorbis.fstubs.* section is an export.
     std::vector<std::string> s_FunctionNames;
 
     for (const LIEF::ELF::Symbol& s_Symbol : GetElfFile().symtab_symbols()) {
@@ -79,7 +77,7 @@ std::vector<std::string> ElfInfo::GetExportedFunctions() const {
 }
 
 std::vector<std::string> ElfInfo::GetExportedObjects() const {
-    // See GetExportedFunctions() - same reasoning, symtab-only, no dynamic_symbols() involved.
+    // SLOP: See GetExportedFunctions() - same reasoning, symtab-only, no dynamic_symbols() involved.
     std::vector<std::string> s_ObjectNames;
 
     for (const LIEF::ELF::Symbol& s_Symbol : GetElfFile().symtab_symbols()) {
@@ -109,7 +107,7 @@ std::optional<std::string> ElfInfo::GetNidForSymbol(const std::string& p_Name) c
         if (!IsStubSymbol(s_Symbol))
             continue;
 
-        // The NID is stored as a raw null-terminated string in the stub section's content,
+        // SLOP: The NID is stored as a raw null-terminated string in the stub section's content,
         // starting at the symbol's value - it is not computed.
         const auto s_Content = s_Symbol.section()->content();
         const auto s_Offset = s_Symbol.value();

@@ -34,6 +34,12 @@ void PrintHelp();
 bool ParseConfig(const argh::parser &p_ArgParser, Config& p_Config);
 void ParseInputLibraries(const Config& p_Config, std::vector<std::shared_ptr<ElfInfo>>& p_SharedObjectFiles);
 
+// SLOP: One entry per unique stub symbol the input ELF actually references (see PLAN.md Phase 2).
+struct ReferencedImport {
+    std::string Name;
+    bool IsFunction;
+};
+
 std::map<std::string, std::string> g_FunctionModuleMap;
 std::map<std::string, std::vector<std::string>> g_ModuleLibraryMap;
 bool g_Verbose = false;
@@ -253,14 +259,26 @@ int main(int p_ArgCount, char* p_Args[])
         return -7;
     }
 
-    // Maybe we should do this completely different
+    // SLOP: Collect every stub import the input ELF actually references. Since the input ELF is
+    // linked against stool's per-symbol archives, a stub symbol only ends up defined here if
+    // something actually called/referenced it - no disassembly/call-graph analysis needed (see
+    // PLAN.md's "Open decision" section).
+    std::vector<ReferencedImport> s_ReferencedImports;
     for (const LIEF::ELF::Symbol& s_InputElfSymbol : s_InputElf.symbols()) {
-        // Check to see if the required symbol is a stub symbol
         if (!ElfInfo::IsStubSymbol(s_InputElfSymbol))
             continue;
 
-        std::cout << std::format("{} Symbol: ({}) ({}) Local: {} Sh: {} Function: {} Variable: {}.{}",
-            KINFO, s_InputElfSymbol.name(), s_InputElfSymbol.demangled_name(), s_InputElfSymbol.is_local(), s_InputElfSymbol.shndx(), s_InputElfSymbol.is_function(), s_InputElfSymbol.is_variable(), KNRM) << std::endl;
+        const auto& s_Name = s_InputElfSymbol.name();
+        if (std::ranges::find_if(s_ReferencedImports, [&](const auto& p_Import) { return p_Import.Name == s_Name; }) != s_ReferencedImports.end())
+            continue;
+
+        s_ReferencedImports.push_back({ s_Name, s_InputElfSymbol.type() == LIEF::ELF::Symbol::TYPE::FUNC });
+    }
+
+    if (g_Verbose) {
+        std::cout << std::format("{}info: found {} referenced import(s).{}", KINFO, s_ReferencedImports.size(), KNRM) << std::endl;
+        for (const auto& s_Import : s_ReferencedImports)
+            std::cout << std::format("\t{} ({}){}", s_Import.Name, s_Import.IsFunction ? "function" : "object", KNRM) << std::endl;
     }
 
     auto s_NeededLibraries = s_InputElfInfo.GetNeededLibraries(); // Gets the list of the library minus the .so extension
