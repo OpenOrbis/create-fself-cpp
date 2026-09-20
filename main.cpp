@@ -349,20 +349,32 @@ int main(int p_ArgCount, char* p_Args[])
         return -7;
     }
 
-    // SLOP: Collect every stub import the input ELF actually references. Since the input ELF is
-    // linked against stool's per-symbol archives, a stub symbol only ends up defined here if
-    // something actually called/referenced it - no disassembly/call-graph analysis needed (see
-    // PLAN.md's "Open decision" section).
+    // SLOP: Collect every stub import the input ELF actually references. The input ELF is now
+    // linked against stool's real per-library shared objects (<library>_stub.so, ET_DYN - not
+    // statically-linked stub archives, see PLAN.md's "Ground truth: the Phase 8 shortcut is real"),
+    // so a referenced import shows up as an ordinary UNDEFINED GLOBAL symbol in .dynsym - exactly
+    // what the real linker left unresolved for the loader to satisfy against each DT_NEEDED
+    // <library>_stub.so. Same underlying principle as before (a symbol only appears here if
+    // something actually referenced it - stool's per-symbol split means unreferenced library
+    // symbols never enter the link at all), just read from .dynsym instead of a defined local
+    // symbol's section name, since there's no local stub body anymore to carry that section.
     std::vector<ReferencedImport> s_ReferencedImports;
-    for (const LIEF::ELF::Symbol& s_InputElfSymbol : s_InputElf.symbols()) {
-        if (!ElfInfo::IsStubSymbol(s_InputElfSymbol))
+    for (const LIEF::ELF::Symbol& s_DynSymbol : s_InputElf.dynamic_symbols()) {
+        if (!s_DynSymbol.is_imported())
             continue;
 
-        const auto& s_Name = s_InputElfSymbol.name();
+        if (s_DynSymbol.binding() != LIEF::ELF::Symbol::BINDING::GLOBAL)
+            continue;
+
+        const auto s_Type = s_DynSymbol.type();
+        if (s_Type != LIEF::ELF::Symbol::TYPE::FUNC && s_Type != LIEF::ELF::Symbol::TYPE::OBJECT)
+            continue;
+
+        const auto& s_Name = s_DynSymbol.name();
         if (std::ranges::find_if(s_ReferencedImports, [&](const auto& p_Import) { return p_Import.Name == s_Name; }) != s_ReferencedImports.end())
             continue;
 
-        s_ReferencedImports.push_back({ s_Name, s_InputElfSymbol.type() == LIEF::ELF::Symbol::TYPE::FUNC });
+        s_ReferencedImports.push_back({ s_Name, s_Type == LIEF::ELF::Symbol::TYPE::FUNC });
     }
 
     if (g_Verbose) {
@@ -882,11 +894,164 @@ int main(int p_ArgCount, char* p_Args[])
     Utils::WriteToBuffer(s_SceSpecialData, s_HashData.data(), s_HashData.size());
     const auto s_HashSize = s_HashData.size();
 
-    // SLOP: PLT/GOT synthesis (PLAN.md Phase 8, IMPLEMENT.md Section 7 step 1). Unlike everything
-    // above, .plt/.got.plt are real, loaded sections in the normal address space - not part of our
-    // custom s_SceSpecialData buffer - so this uses LIEF's actual Binary::add(Section) rather than
-    // hand-written buffer offsets. Only function imports get PLT/GOT entries; object imports are
-    // handled separately via DT_SCE_RELA (step 3).
+    // SLOP: PLT/GOT/relocations (PLAN.md Phase 8) - the input ELF is now linked against stool's
+    // real per-library shared objects instead of a static stub archive, so the standard linker
+    // (lld) already built a correct .plt/.got.plt (byte-for-byte the same trampoline shape this
+    // tool used to synthesize by hand, confirmed against two real Sony OELFs), a real .got for
+    // object references, and real .rela.plt/.rela.dyn relocations pointing at them - confirmed by
+    // direct prototyping (see PLAN.md's "Ground truth: the Phase 8 shortcut is real"). So this
+    // reads that already-correct structure and re-tags it into DT_SCE_* form, instead of
+    // allocating new sections and scanning/patching .text for E8/LEA byte patterns. Nothing here
+    // adds a loaded section or moves anything else in the file, so (unlike the old approach, kept
+    // commented out below for reference) no address goes stale partway through this section.
+
+    // Map each resolved import's name to its DT_SCE_SYMTAB index (2 + position in
+    // s_OrderedResolvedImports - same numbering DT_SCE_SYMTAB/DT_SCE_HASH use everywhere else).
+    std::map<std::string, std::size_t> s_SceSymtabIndexByName;
+    for (std::size_t s_Index = 0; s_Index < s_OrderedResolvedImports.size(); ++s_Index)
+        s_SceSymtabIndexByName[s_OrderedResolvedImports[s_Index].SymbolName] = 2 + s_Index;
+
+    constexpr auto ElfRInfo = [](uint32_t p_Sym, uint32_t p_Type) -> uint64_t {
+        return (static_cast<uint64_t>(p_Sym) << 32) | p_Type;
+    };
+
+    // .plt/.got.plt/.got already exist - the real linker built them. Just read their real
+    // addresses (.got is only used for the verbose log below - each relocation's own address()
+    // is already the correct r_offset regardless of which section it falls in).
+    auto* s_PltSectionPtr = s_InputElf.get_section(".plt");
+    auto* s_GotPltSectionPtr = s_InputElf.get_section(".got.plt");
+    auto* s_GotSectionPtr = s_InputElf.get_section(".got");
+    const auto s_PltBase = s_PltSectionPtr ? s_PltSectionPtr->virtual_address() : 0;
+    const auto s_GotPltBase = s_GotPltSectionPtr ? s_GotPltSectionPtr->virtual_address() : 0;
+    const auto s_GotBase = s_GotSectionPtr ? s_GotSectionPtr->virtual_address() : 0;
+
+    // SLOP: DT_SCE_JMPREL (PLAN.md Phase 8 step 2) - re-tag the real .rela.plt
+    // R_X86_64_JUMP_SLOT entries the linker already built. r_offset is already a genuine
+    // .got.plt slot address (no change needed); only r_sym is remapped, from "index into the
+    // input ELF's own .dynsym" to "index into our DT_SCE_SYMTAB".
+    const auto s_JumpSlotType = LIEF::ELF::Relocation::to_value(LIEF::ELF::Relocation::TYPE::X86_64_JUMP_SLOT);
+
+    std::vector<uint8_t> s_JmpRelData;
+    for (const LIEF::ELF::Relocation& s_Reloc : s_InputElf.pltgot_relocations()) {
+        if (!s_Reloc.has_symbol()) {
+            std::cerr << std::format("{}warn: .rela.plt has an entry with no symbol at 0x{:x}; skipping.{}", KWARN, s_Reloc.address(), KNRM) << std::endl;
+            continue;
+        }
+
+        const auto& s_Name = s_Reloc.symbol()->name();
+        const auto s_It = s_SceSymtabIndexByName.find(s_Name);
+        if (s_It == s_SceSymtabIndexByName.end()) {
+            std::cerr << std::format("{}warn: .rela.plt references {} which was not resolved to a module/library; it will not be usable.{}", KWARN, s_Name, KNRM) << std::endl;
+            continue;
+        }
+
+        const Elf64Rela s_JmpRelEntry = {
+            .r_offset = s_Reloc.address(),
+            .r_info = ElfRInfo(static_cast<uint32_t>(s_It->second), s_JumpSlotType),
+            .r_addend = 0,
+        };
+        Utils::WriteToBuffer(s_JmpRelData, &s_JmpRelEntry, sizeof(s_JmpRelEntry));
+    }
+
+    const auto s_FuncCount = s_JmpRelData.size() / sizeof(Elf64Rela);
+
+#if defined(CDEBUG)
+    std::ofstream("jmpreldata.bin", std::ios::binary).write(reinterpret_cast<const char*>(s_JmpRelData.data()), static_cast<std::streamsize>(s_JmpRelData.size()));
+#endif
+
+    Utils::Align(s_SceSpecialData, 8);
+    const auto s_JmpRelOffset = s_SceSpecialData.size();
+    Utils::WriteToBuffer(s_SceSpecialData, s_JmpRelData.data(), s_JmpRelData.size());
+    const auto s_JmpRelSize = s_JmpRelData.size();
+
+    if (g_Verbose) {
+        std::cout << std::format("{}info: .plt at 0x{:x}, .got.plt at 0x{:x} (already built by the real linker), {} function import(s){}",
+            KINFO, s_PltBase, s_GotPltBase, s_FuncCount, KNRM) << std::endl;
+        for (std::size_t s_N = 0; s_N < s_FuncCount; ++s_N) {
+            Elf64Rela s_Entry{};
+            std::memcpy(&s_Entry, s_JmpRelData.data() + s_N * sizeof(Elf64Rela), sizeof(Elf64Rela));
+            std::cout << std::format("{}info: DT_SCE_JMPREL[{}] r_offset=0x{:x} r_sym={} r_type={} r_addend={}{}",
+                KINFO, s_N, s_Entry.r_offset, s_Entry.r_info >> 32, s_Entry.r_info & 0xffffffff, s_Entry.r_addend, KNRM) << std::endl;
+        }
+    }
+
+    // SLOP: DT_SCE_RELA (PLAN.md Phase 8 step 3) - re-tag the real .rela.dyn entries the linker
+    // already built. This handles both kinds of entries confirmed to live there (PLAN.md
+    // ground-truth point 13): R_X86_64_GLOB_DAT (one per object import, r_sym remapped the same
+    // way as JMPREL above) and R_X86_64_RELATIVE (ordinary PIE load-bias fixups, r_sym always 0,
+    // copied through unchanged). Previously only GLOB_DAT was synthesized and RELATIVE entries
+    // were merely flagged as "not yet merged" (PLAN.md's largest real-sample category, ~255k
+    // entries there) - now that the real table is read directly instead of synthesizing GLOB_DAT
+    // from scratch, RELATIVE entries are right there in the same pass, so merging them is no
+    // longer extra work.
+    const auto s_GlobDatType = LIEF::ELF::Relocation::to_value(LIEF::ELF::Relocation::TYPE::X86_64_GLOB_DAT);
+    const auto s_RelativeType = LIEF::ELF::Relocation::to_value(LIEF::ELF::Relocation::TYPE::X86_64_RELATIVE);
+
+    std::vector<uint8_t> s_RelaData;
+    std::size_t s_GlobDatCount = 0;
+    std::size_t s_RelativeCount = 0;
+
+    for (const LIEF::ELF::Relocation& s_Reloc : s_InputElf.dynamic_relocations()) {
+        const auto s_Type = LIEF::ELF::Relocation::to_value(s_Reloc.type());
+
+        if (s_Type == s_RelativeType) {
+            const Elf64Rela s_RelaEntry = {
+                .r_offset = s_Reloc.address(),
+                .r_info = ElfRInfo(0, s_RelativeType),
+                .r_addend = s_Reloc.addend(),
+            };
+            Utils::WriteToBuffer(s_RelaData, &s_RelaEntry, sizeof(s_RelaEntry));
+            ++s_RelativeCount;
+            continue;
+        }
+
+        if (s_Type == s_GlobDatType) {
+            if (!s_Reloc.has_symbol()) {
+                std::cerr << std::format("{}warn: .rela.dyn has a GLOB_DAT entry with no symbol at 0x{:x}; skipping.{}", KWARN, s_Reloc.address(), KNRM) << std::endl;
+                continue;
+            }
+
+            const auto& s_Name = s_Reloc.symbol()->name();
+            const auto s_It = s_SceSymtabIndexByName.find(s_Name);
+            if (s_It == s_SceSymtabIndexByName.end()) {
+                std::cerr << std::format("{}warn: .rela.dyn references {} which was not resolved to a module/library; it will not be usable.{}", KWARN, s_Name, KNRM) << std::endl;
+                continue;
+            }
+
+            const Elf64Rela s_RelaEntry = {
+                .r_offset = s_Reloc.address(),
+                .r_info = ElfRInfo(static_cast<uint32_t>(s_It->second), s_GlobDatType),
+                .r_addend = s_Reloc.addend(),
+            };
+            Utils::WriteToBuffer(s_RelaData, &s_RelaEntry, sizeof(s_RelaEntry));
+            ++s_GlobDatCount;
+            continue;
+        }
+
+        // Anything else (e.g. the scattered-static-data R_X86_64_64 pattern - PLAN.md
+        // ground-truth point 13) is a different, still-unimplemented mechanism - flagged rather
+        // than silently dropped.
+        std::cerr << std::format("{}warn: .rela.dyn has an entry of unhandled relocation type {} at 0x{:x}; it will not be merged into DT_SCE_RELA.{}",
+            KWARN, static_cast<uint32_t>(s_Type), s_Reloc.address(), KNRM) << std::endl;
+    }
+
+#if defined(CDEBUG)
+    std::ofstream("reladata.bin", std::ios::binary).write(reinterpret_cast<const char*>(s_RelaData.data()), static_cast<std::streamsize>(s_RelaData.size()));
+#endif
+
+    Utils::Align(s_SceSpecialData, 8);
+    const auto s_RelaOffset = s_SceSpecialData.size();
+    Utils::WriteToBuffer(s_SceSpecialData, s_RelaData.data(), s_RelaData.size());
+    const auto s_RelaSize = s_RelaData.size();
+
+    if (g_Verbose) {
+        std::cout << std::format("{}info: .got at 0x{:x}, DT_SCE_RELA: {} GLOB_DAT (object import) entries, {} RELATIVE (PIE fixup) entries{}",
+            KINFO, s_GotBase, s_GlobDatCount, s_RelativeCount, KNRM) << std::endl;
+    }
+
+    // SLOP: original from-scratch synthesis, kept for reference (see the comment above for why
+    // this was replaced). Not compiled, not called from anywhere anymore.
+    /*
     std::vector<std::size_t> s_FunctionImportIndices; // indices into s_OrderedResolvedImports, in order
     std::vector<std::size_t> s_ObjectImportIndices;
     for (std::size_t s_Index = 0; s_Index < s_OrderedResolvedImports.size(); ++s_Index) {
@@ -973,40 +1138,22 @@ int main(int p_ArgCount, char* p_Args[])
     // NOT STRTAB-relative), but each entry's r_offset is a genuine virtual address (the function's
     // real .got.plt slot, computed above). r_sym indexes DT_SCE_SYMTAB using the same numbering as
     // everywhere else (symtab index 2 + position in s_OrderedResolvedImports).
-    constexpr auto ElfRInfo = [](uint32_t p_Sym, uint32_t p_Type) -> uint64_t {
+    constexpr auto ElfRInfo_Original = [](uint32_t p_Sym, uint32_t p_Type) -> uint64_t {
         return (static_cast<uint64_t>(p_Sym) << 32) | p_Type;
     };
-    const auto s_JumpSlotType = LIEF::ELF::Relocation::to_value(LIEF::ELF::Relocation::TYPE::X86_64_JUMP_SLOT);
+    const auto s_JumpSlotType_Original = LIEF::ELF::Relocation::to_value(LIEF::ELF::Relocation::TYPE::X86_64_JUMP_SLOT);
 
-    std::vector<uint8_t> s_JmpRelData;
+    std::vector<uint8_t> s_JmpRelData_Original;
     for (std::size_t s_N = 0; s_N < s_FuncCount; ++s_N) {
         const auto s_SymtabIndex = 2 + s_FunctionImportIndices[s_N];
         const auto s_GotSlotAddr = s_GotPltBase + 8 * (3 + s_N);
 
         const Elf64Rela s_JmpRelEntry = {
             .r_offset = s_GotSlotAddr,
-            .r_info = ElfRInfo(static_cast<uint32_t>(s_SymtabIndex), s_JumpSlotType),
+            .r_info = ElfRInfo_Original(static_cast<uint32_t>(s_SymtabIndex), s_JumpSlotType_Original),
             .r_addend = 0,
         };
-        Utils::WriteToBuffer(s_JmpRelData, &s_JmpRelEntry, sizeof(s_JmpRelEntry));
-    }
-
-#if defined(CDEBUG)
-    std::ofstream("jmpreldata.bin", std::ios::binary).write(reinterpret_cast<const char*>(s_JmpRelData.data()), static_cast<std::streamsize>(s_JmpRelData.size()));
-#endif
-
-    Utils::Align(s_SceSpecialData, 8);
-    const auto s_JmpRelOffset = s_SceSpecialData.size();
-    Utils::WriteToBuffer(s_SceSpecialData, s_JmpRelData.data(), s_JmpRelData.size());
-    const auto s_JmpRelSize = s_JmpRelData.size();
-
-    if (g_Verbose) {
-        for (std::size_t s_N = 0; s_N < s_FuncCount; ++s_N) {
-            Elf64Rela s_Entry{};
-            std::memcpy(&s_Entry, s_JmpRelData.data() + s_N * sizeof(Elf64Rela), sizeof(Elf64Rela));
-            std::cout << std::format("{}info: DT_SCE_JMPREL[{}] r_offset=0x{:x} r_sym={} r_type={} r_addend={}{}",
-                KINFO, s_N, s_Entry.r_offset, s_Entry.r_info >> 32, s_Entry.r_info & 0xffffffff, s_Entry.r_addend, KNRM) << std::endl;
-        }
+        Utils::WriteToBuffer(s_JmpRelData_Original, &s_JmpRelEntry, sizeof(s_JmpRelEntry));
     }
 
     // SLOP: Single pass over every executable section looking for reference sites (PLAN.md
@@ -1053,9 +1200,6 @@ int main(int p_ArgCount, char* p_Args[])
         const auto s_Content = s_ExecSection.content();
         const auto s_SectionAddr = s_ExecSection.virtual_address();
 
-        if (g_Verbose)
-            std::cout << std::format("{}info: scanning section '{}' addr=0x{:x} size={} for reference sites.{}", KINFO, s_ExecSection.name(), s_SectionAddr, s_Content.size(), KNRM) << std::endl;
-
         for (std::size_t s_Offset = 0; s_Offset < s_Content.size(); ++s_Offset) {
             if (s_Content[s_Offset] == 0xe8 && s_Offset + 5 <= s_Content.size()) {
                 int32_t s_Rel32;
@@ -1088,36 +1232,6 @@ int main(int p_ArgCount, char* p_Args[])
         }
     }
 
-    // SLOP: DT_SCE_RELA (PLAN.md Phase 8 step 3) - one R_X86_64_GLOB_DAT entry per object import
-    // that was actually found referenced (an object resolved in Phase 3 but with zero found LEA
-    // sites is warned about, not silently dropped - most likely means the detection pattern above
-    // doesn't cover how that particular reference was compiled).
-    //
-    // Confirmed against a large real production title (689 symtab entries, ~2700 R_X86_64_64
-    // relocations) that real DT_SCE_RELA content actually splits into two distinct patterns:
-    // R_X86_64_GLOB_DAT (type 6) entries each have a UNIQUE r_sym in a tightly GOT-clustered
-    // address range - exactly the "one dedicated slot, code loads through it" shape this tool
-    // builds - while R_X86_64_64 (type 1, nonzero r_sym) entries repeat the SAME r_sym across many
-    // scattered .data/.rodata locations (static initializers directly embedding an external
-    // symbol's address as one field of a larger structure, e.g. a function-pointer table).
-    // GLOB_DAT is therefore the correct type for what's built here; the scattered-static-data
-    // pattern is a different, unimplemented mechanism (see below).
-    //
-    // NOT YET IMPLEMENTED: (1) merging in any pre-existing R_X86_64_RELATIVE entries the input
-    // ELF's own linker may have already generated (ordinary PIE load-bias fixups, unrelated to
-    // imports - by far the largest category in the real sample, ~255k entries there). (2) the
-    // scattered-static-data R_X86_64_64 pattern just described. stub_sample has neither
-    // (`dynamic_relocations()` is empty for it), so this isn't exercised yet; flagged rather than
-    // silently dropped for a project that does have them.
-    if (auto s_ExistingRelocs = s_InputElf.dynamic_relocations(); !s_ExistingRelocs.empty()) {
-        std::size_t s_ExistingRelocCount = 0;
-        for (const auto& s_Reloc : s_ExistingRelocs)
-            ++s_ExistingRelocCount;
-
-        std::cerr << std::format("{}warn: input ELF has {} pre-existing dynamic relocation(s) that are not yet merged into DT_SCE_RELA.{}",
-            KWARN, s_ExistingRelocCount, KNRM) << std::endl;
-    }
-
     std::vector<std::size_t> s_PatchedObjectIndices;
     for (std::size_t s_ObjIdx : s_ObjectImportIndices) {
         if (std::ranges::any_of(s_LeaSites, [&](const auto& p_Site) { return p_Site.ImportIndex == s_ObjIdx; }))
@@ -1127,8 +1241,8 @@ int main(int p_ArgCount, char* p_Args[])
                 KWARN, s_OrderedResolvedImports[s_ObjIdx].SymbolName, KNRM) << std::endl;
     }
 
-    LIEF::ELF::Section* s_GotSectionPtr = nullptr;
-    uint64_t s_GotBase = 0;
+    LIEF::ELF::Section* s_GotSectionPtr_Original = nullptr;
+    uint64_t s_GotBase_Original = 0;
     if (!s_PatchedObjectIndices.empty()) {
         // ALLOC only, deliberately no WRITE: confirmed against the reference OELF's own .got
         // (RELRO-style - the OS loader still writes the resolved address here once during its
@@ -1138,24 +1252,24 @@ int main(int p_ArgCount, char* p_Args[])
         s_GotSection.add(LIEF::ELF::Section::FLAGS::ALLOC);
         s_GotSection.alignment(0x8);
         s_GotSection.content(std::vector<uint8_t>(8 * s_PatchedObjectIndices.size(), 0));
-        s_GotSectionPtr = s_InputElf.add(s_GotSection, true);
-        s_GotBase = s_GotSectionPtr->virtual_address();
+        s_GotSectionPtr_Original = s_InputElf.add(s_GotSection, true);
+        s_GotBase_Original = s_GotSectionPtr_Original->virtual_address();
     }
 
-    std::vector<uint8_t> s_RelaData;
-    const auto s_GlobDatType = LIEF::ELF::Relocation::to_value(LIEF::ELF::Relocation::TYPE::X86_64_GLOB_DAT);
+    std::vector<uint8_t> s_RelaData_Original;
+    const auto s_GlobDatType_Original = LIEF::ELF::Relocation::to_value(LIEF::ELF::Relocation::TYPE::X86_64_GLOB_DAT);
 
     for (std::size_t s_Slot = 0; s_Slot < s_PatchedObjectIndices.size(); ++s_Slot) {
         const auto s_ObjIdx = s_PatchedObjectIndices[s_Slot];
         const auto s_SymtabIndex = 2 + s_ObjIdx;
-        const auto s_SlotAddr = s_GotBase + 8 * s_Slot;
+        const auto s_SlotAddr = s_GotBase_Original + 8 * s_Slot;
 
         const Elf64Rela s_RelaEntry = {
             .r_offset = s_SlotAddr,
-            .r_info = ElfRInfo(static_cast<uint32_t>(s_SymtabIndex), s_GlobDatType),
+            .r_info = ElfRInfo_Original(static_cast<uint32_t>(s_SymtabIndex), s_GlobDatType_Original),
             .r_addend = 0,
         };
-        Utils::WriteToBuffer(s_RelaData, &s_RelaEntry, sizeof(s_RelaEntry));
+        Utils::WriteToBuffer(s_RelaData_Original, &s_RelaEntry, sizeof(s_RelaEntry));
 
         // Patch every found LEA site for this object: 0x8D (LEA) -> 0x8B (MOV), rel32 retargeted
         // at this GOT slot. Same instruction length either way, so nothing downstream shifts.
@@ -1171,31 +1285,9 @@ int main(int p_ArgCount, char* p_Args[])
             std::memcpy(s_PatchContent.data() + s_Site.OffsetInSection + 3, &s_NewRel32, sizeof(s_NewRel32));
 
             s_PatchSection->content(s_PatchContent);
-
-            if (g_Verbose)
-                std::cout << std::format("{}info: patched object reference to {} at {}+0x{:x} (LEA -> MOV, GOT slot 0x{:x}).{}",
-                    KINFO, s_OrderedResolvedImports[s_ObjIdx].SymbolName, s_Site.SectionName, s_Site.OffsetInSection, s_SlotAddr, KNRM) << std::endl;
         }
     }
-
-#if defined(CDEBUG)
-    std::ofstream("reladata.bin", std::ios::binary).write(reinterpret_cast<const char*>(s_RelaData.data()), static_cast<std::streamsize>(s_RelaData.size()));
-#endif
-
-    Utils::Align(s_SceSpecialData, 8);
-    const auto s_RelaOffset = s_SceSpecialData.size();
-    Utils::WriteToBuffer(s_SceSpecialData, s_RelaData.data(), s_RelaData.size());
-    const auto s_RelaSize = s_RelaData.size();
-
-    if (g_Verbose) {
-        std::cout << std::format("{}info: .got at 0x{:x}, {} object import(s) patched{}", KINFO, s_GotBase, s_PatchedObjectIndices.size(), KNRM) << std::endl;
-        for (std::size_t s_Slot = 0; s_Slot < s_PatchedObjectIndices.size(); ++s_Slot) {
-            Elf64Rela s_Entry{};
-            std::memcpy(&s_Entry, s_RelaData.data() + s_Slot * sizeof(Elf64Rela), sizeof(Elf64Rela));
-            std::cout << std::format("{}info: DT_SCE_RELA[{}] r_offset=0x{:x} r_sym={} r_type={} r_addend={}{}",
-                KINFO, s_Slot, s_Entry.r_offset, s_Entry.r_info >> 32, s_Entry.r_info & 0xffffffff, s_Entry.r_addend, KNRM) << std::endl;
-        }
-    }
+    */
 
     // Handle the DT_SCE_* entries
     LIEF::ELF::DynamicEntry s_SceStrTabEntry(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_STRTAB), s_ModuleListStartOffset);

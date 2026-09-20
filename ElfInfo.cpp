@@ -11,6 +11,19 @@ std::string ElfInfo::GetLibraryName() const {
 }
 
 std::string ElfInfo::GetModuleName() const {
+    // SLOP: .openorbis.finfo.<module> sections carry zero content (just a bare section
+    // directive, nothing else) - fine as long as nothing actually links the object, but once
+    // stool started linking a real shared object instead of just compiling .o's, the linker
+    // treats an entirely-empty section as dead weight and drops it (confirmed via readelf: only
+    // .openorbis.fstubs.<library>, which has real symbol content, survives real linking).
+    // stool's own directory layout already encodes the same information just as reliably -
+    // <module>/<library>_stub.so - and always has, by construction (StubGenerator.cs passes the
+    // exact same module name for both the section name and the directory) - so that's the
+    // primary source now. The section lookup is kept as a fallback for any ELF not laid out this
+    // way (e.g. an older, still-unlinked .o from the previous archive-style build).
+    if (const auto s_ModuleFromPath = m_FilePath.parent_path().filename().string(); !s_ModuleFromPath.empty())
+        return s_ModuleFromPath;
+
     return GetStubByName(c_FInfoPrefix);
 }
 
@@ -108,9 +121,13 @@ std::optional<std::string> ElfInfo::GetNidForSymbol(const std::string& p_Name) c
             continue;
 
         // SLOP: The NID is stored as a raw null-terminated string in the stub section's content,
-        // starting at the symbol's value - it is not computed.
+        // starting at the symbol's value - it is not computed. value() is section-relative only
+        // for an unlinked ET_REL object (sh_addr == 0 there, so subtracting it is a no-op); for a
+        // real linked ET_DYN .so (stool now links one per library instead of just compiling to
+        // .o - see PLAN.md's "Ground truth: the Phase 8 shortcut is real") it's an absolute
+        // virtual address, so the section's own virtual_address() has to be subtracted back out.
         const auto s_Content = s_Symbol.section()->content();
-        const auto s_Offset = s_Symbol.value();
+        const auto s_Offset = s_Symbol.value() - s_Symbol.section()->virtual_address();
 
         if (s_Offset >= s_Content.size())
             break;
