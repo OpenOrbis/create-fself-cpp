@@ -740,14 +740,29 @@ int main(int p_ArgCount, char* p_Args[])
         s_SceImportEntries.emplace_back(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_IMPORT_LIB_ATTR), s_SceImportLibAttribute.Value);
     }
 
-    // DT_NEEDED (standard tag) - one per module, value = STRTAB-relative offset of its <name>.prx
-    // string. Reuses DT_SCE_STRTAB as its string base since there's no separate standard .dynstr
-    // in the finished OELF (PLAN.md ground-truth point 6). These replace whatever DT_NEEDED
-    // entries the input ELF originally had (from whatever it was linked against before SCE
-    // processing) - Section 9 splices them into the output ELF's .dynamic section.
-    std::vector<LIEF::ELF::DynamicEntry> s_NeededEntries;
+    // DT_NEEDED (standard tag) - one per module, <name>.prx string. These replace whatever
+    // DT_NEEDED entries the input ELF originally had (pointing at stool's build-time-only
+    // <library>_stub.so files) - Section 8 splices them into the output ELF's .dynamic section.
+    //
+    // SLOP: originally built as plain LIEF::ELF::DynamicEntry(TAG::NEEDED, precomputed offset)
+    // objects, reusing DT_SCE_STRTAB as the string base the same way every DT_SCE_* NameOffset
+    // does (PLAN.md ground-truth point 6 - there's no separate standard .dynstr in the real
+    // reference OELF). That crashed: LIEF's builder unconditionally downcasts every
+    // TAG::NEEDED-tagged entry to DynamicEntryLibrary when computing .dynstr's size
+    // (ExeLayout::dynstr_size(), which every Binary::write() goes through, tag-matching alone -
+    // not real RTTI), and a plain DynamicEntry object doesn't actually have the string field that
+    // downcast assumes exists, so it read garbage heap memory as a string length and threw
+    // std::bad_alloc trying to allocate ~93TB. DynamicEntryLibrary's value is always
+    // builder-computed from its name() (Value is fixed at construction to 0, not settable), so
+    // there is no way to make its d_val land in DT_SCE_STRTAB via this path.
+    // **Known deviation from ground truth, not yet resolved**: using DynamicEntryLibrary means
+    // these DT_NEEDED entries now point into a real, separate .dynstr/DT_STRTAB that LIEF manages
+    // itself, not DT_SCE_STRTAB like the reference OELF does - correct entry count/order/strings,
+    // but not the exact byte-for-byte offset relationship. Revisit if this needs to be
+    // byte-exact; for now this is what avoids the crash while staying structurally correct.
+    std::vector<LIEF::ELF::DynamicEntryLibrary> s_NeededEntries;
     for (const auto& s_ModuleName : s_ModuleOrder) {
-        s_NeededEntries.emplace_back(LIEF::ELF::DynamicEntry::TAG::NEEDED, s_ModuleListOffsets[s_ModuleName] - s_ModuleListStartOffset);
+        s_NeededEntries.emplace_back(s_ModuleName + ".prx");
     }
 
     if (g_Verbose) {
@@ -765,8 +780,8 @@ int main(int p_ArgCount, char* p_Args[])
         }
 
         for (std::size_t s_Index = 0; s_Index < s_NeededEntries.size(); ++s_Index) {
-            std::cout << std::format("{}info: DT_NEEDED[{}] (module '{}') value=0x{:x}{}",
-                KINFO, s_Index, s_ModuleOrder[s_Index], s_NeededEntries[s_Index].value(), KNRM) << std::endl;
+            std::cout << std::format("{}info: DT_NEEDED[{}] (module '{}') name='{}'{}",
+                KINFO, s_Index, s_ModuleOrder[s_Index], s_NeededEntries[s_Index].name(), KNRM) << std::endl;
         }
     }
 
@@ -1363,91 +1378,161 @@ int main(int p_ArgCount, char* p_Args[])
 #endif
 */
 
-    // TODO: Iterate all sections
-    /*
-    for (auto s_InputSectionIndex = 0; s_InputSectionIndex < s_InputElfSectionsCount; s_InputSectionIndex++) {
-        ELFIO::section* s_InputSection = s_InputElf.sections[s_InputSectionIndex];
+    // SLOP: PLAN.md Phase 9 / IMPLEMENT.md Section 8 - attach everything built above to the
+    // actual output ELF. Nothing before this point has modified s_InputElf's .dynamic section or
+    // segment list; it was all just building buffers/DynamicEntry objects in memory.
 
-        // Filter out anything that is not SHT_DYNAMIC with the name .dynamic
-        if (s_InputSection->get_type() != ELFIO::SHT_DYNAMIC ||
-            s_InputSection->get_name() != ".dynamic")
-            continue;
+    // SLOP: originally also stripped STRTAB/SYMTAB/HASH/GNU_HASH/PLTGOT/PLTRELSZ/PLTREL/JMPREL/
+    // RELA/RELASZ/RELAENT/RELACOUNT/RELCOUNT here, matching the real reference OELF (which has
+    // only DT_SCE_* tags, none of these standard ones). That crashed too, for a related but
+    // distinct reason from the DT_NEEDED bug above: LIEF's builder doesn't treat "no more DT_JMPREL
+    // entry" as "stop touching .rela.plt" - it still holds the original Relocation objects
+    // (binary_->pltgot_relocations()/dynamic_relocations(), parsed from the input file) and tries
+    // to rebuild/repatch .rela.plt/.rela.dyn's content from them on every write() regardless,
+    // needing DT_JMPREL/DT_PLTRELSZ/etc. to still exist to know where to patch - remove them and
+    // it hard-errors ("Unable to find the DT_JMPREL entry") instead. Short of clearing those
+    // Relocation collections directly (not exposed) or hand-rebuilding .dynamic as raw bytes
+    // bypassing LIEF's DynamicEntry object model entirely (a materially bigger change), the
+    // pragmatic fix is to leave these standard tags in place - they still point at real, valid,
+    // unmodified structures (nothing wrong with them, just redundant with the new DT_SCE_*
+    // equivalents pointing at our own copy of the same semantic data).
+    // **Known deviation from ground truth**: the real reference OELF has only DT_SCE_* tags for
+    // symtab/hash/plt/rela, this output currently has both. Structurally valid, not byte-exact -
+    // same category of compromise as the DT_NEEDED/.dynstr deviation above.
+    for (const auto s_Tag : {
+        LIEF::ELF::DynamicEntry::TAG::NEEDED,
+        LIEF::ELF::DynamicEntry::TAG::RUNPATH,
+        LIEF::ELF::DynamicEntry::TAG::RPATH,
+        LIEF::ELF::DynamicEntry::TAG::FLAGS_1,
+    }) {
+        s_InputElf.remove(s_Tag);
+    }
 
-        // Use ELFIO's accessor
-        ELFIO::dynamic_section_accessor s_Dynamic(s_InputElf, s_InputSection);
+    // Attach the rebuilt standard DT_NEEDED entries (one per module, <name>.prx-shaped) and every
+    // DT_SCE_* entry built in Sections 5-7.
+    for (const auto& s_Entry : s_NeededEntries)
+        s_InputElf.add(s_Entry);
+    for (const auto& s_Entry : s_SceNeededModules)
+        s_InputElf.add(s_Entry);
+    for (const auto& s_Entry : s_SceImportEntries)
+        s_InputElf.add(s_Entry);
 
-        // Manually add the FileName
-        s_Dynamic.insert_entry(0, s_SceFileName.d_tag, s_SceFileName.d_un.d_val);
+    s_InputElf.add(s_SceStrTabEntry);
+    s_InputElf.add(s_SceStrSzEntry);
+    s_InputElf.add(s_SceSymTabEntry);
+    s_InputElf.add(s_SceSymTabSzEntry);
+    s_InputElf.add(s_SceSymEntEntry);
+    s_InputElf.add(s_SceHashEntry);
+    s_InputElf.add(s_SceHashSzEntry);
+    auto& s_AttachedPltGotEntry = s_InputElf.add(s_ScePltGotEntry);
+    s_InputElf.add(s_SceJmpRelEntry);
+    s_InputElf.add(s_ScePltRelSzEntry);
+    s_InputElf.add(s_ScePltRelEntry);
+    s_InputElf.add(s_SceRelaEntry);
+    s_InputElf.add(s_SceRelaSzEntry);
+    s_InputElf.add(s_SceRelaEntEntry);
+    s_InputElf.add(s_SceModuleInfoEntry);
+    s_InputElf.add(s_SceModuleAttrEntry);
+    s_InputElf.add(s_SceFileNameEntry);
+    s_InputElf.add(s_SceFingerprintEntry);
 
-        // Manually add fingerprint
-        s_Dynamic.insert_entry(0, s_SceFingerprint.d_tag, s_SceFingerprint.d_un.d_val);
-
-        // Manually add SCE_MODULE_INFO
-        s_Dynamic.insert_entry(0, s_SceModuleInfo.d_tag, s_SceModuleInfo.d_un.d_val);
-        s_Dynamic.insert_entry(0, s_SceModuleAttr.d_tag, s_SceModuleAttr.d_un.d_val);
-
-        // Add the sce import entries to the ELF
-        for (auto& s_SceImportEntry : s_SceImportEntries) {
-            s_Dynamic.insert_entry(0, s_SceImportEntry.d_tag, s_SceImportEntry.d_un.d_val);
-        }
-
-        // We need to update the DT_FLAGS if we are building a prx
-        if (s_ExecutableType == ExecutableType::Prx) {
-            const auto s_DynamicEntryCount = s_Dynamic.get_entries_num();
-
-            for (auto s_DynamicIndex = 0; s_DynamicIndex < s_DynamicEntryCount; s_DynamicIndex++) {
-                std::string s_DynamicStr;
-                ELFIO::Elf_Xword s_DynamicTag = 0;
-                ELFIO::Elf_Xword s_DynamicValue = 0;
-                if (!s_Dynamic.get_entry(s_DynamicIndex, s_DynamicTag, s_DynamicValue, s_DynamicStr))
-                    continue;
-
-                if (s_DynamicTag != ELFIO::DT_FLAGS)
-                    continue;
-
-                // TODO: Update the DT_FLAGS entry with
-                // ELFIO::DF_TEXTREL
+    // SLOP: PRX-specific DT_FLAGS/DF_TEXTREL (PLAN.md Phase 9 point 4) - confirmed real (the
+    // reference OELF has FLAGS: TEXTREL set), restoring the old ELFIO-era dead code's intent with
+    // LIEF's own DynamicEntryFlags helper instead of manual tag/value pairs. stub_sample's own
+    // rebuilt `.dynamic` has no DT_FLAGS entry at all by default (confirmed via readelf -d before
+    // this rework), so this normally adds one fresh - but ORs into any pre-existing value instead
+    // of blindly overwriting it, in case a real project's own build already sets other DF_* bits.
+    if (s_Config.Type == Config::ExecutableType::Prx) {
+        uint64_t s_ExistingFlags = 0;
+        for (const auto& s_Entry : s_InputElf.dynamic_entries()) {
+            if (s_Entry.tag() == LIEF::ELF::DynamicEntry::TAG::FLAGS) {
+                s_ExistingFlags = s_Entry.value();
+                break;
             }
         }
-    }*/
 
-    // Create the custom segment (.sce_special) with the custom content
+        s_InputElf.remove(LIEF::ELF::DynamicEntry::TAG::FLAGS);
+        s_InputElf.add(LIEF::ELF::DynamicEntryFlags::create_dt_flag(
+            s_ExistingFlags | static_cast<uint64_t>(LIEF::ELF::DynamicEntryFlags::FLAG::TEXTREL)));
+
+        if (g_Verbose)
+            std::cout << std::format("{}info: DT_FLAGS set to 0x{:x} (DF_TEXTREL) for PRX output.{}",
+                KINFO, s_ExistingFlags | static_cast<uint64_t>(LIEF::ELF::DynamicEntryFlags::FLAG::TEXTREL), KNRM) << std::endl;
+    }
+
+    // Attach PT_SCE_DYNLIBDATA with Sections 4-7's finished buffer as its content - every
+    // DT_SCE_* offset above is relative to this segment's own start (zero-based), computed as
+    // s_SceSpecialData.size() at each append, so it stays correct regardless of where this
+    // segment actually lands in the output file.
     LIEF::ELF::Segment s_SceSpecialSegment;
     s_SceSpecialSegment.type(static_cast<LIEF::ELF::Segment::TYPE>(PT_SCE_DYNLIBDATA));
     s_SceSpecialSegment.add(LIEF::ELF::Segment::FLAGS::R);
     s_SceSpecialSegment.alignment(0x10);
+    s_SceSpecialSegment.content(s_SceSpecialData);
+    auto* s_AttachedSpecialSegment = s_InputElf.add(s_SceSpecialSegment);
 
-    // SCE Comment
+    // SLOP: PT_SCE_COMMENT/.prodg_meta_data and PT_SCE_VERSION/.sceversion have real content in
+    // the reference file (ProDG debugger metadata, a version blob respectively) that hasn't been
+    // reverse-engineered (PLAN.md Phase 9 point 3, IMPLEMENT.md Section 8's open item) - attached
+    // here as empty placeholder segments, explicitly not "done".
     LIEF::ELF::Segment s_SceCommentSegment;
     s_SceCommentSegment.type(static_cast<LIEF::ELF::Segment::TYPE>(PT_SCE_COMMENT));
     s_SceCommentSegment.add(LIEF::ELF::Segment::FLAGS::NONE);
     s_SceCommentSegment.alignment(0x10);
+    s_InputElf.add(s_SceCommentSegment);
 
-    // SCE Version
     LIEF::ELF::Segment s_SceVersionSegment;
     s_SceVersionSegment.type(static_cast<LIEF::ELF::Segment::TYPE>(PT_SCE_VERSION));
     s_SceVersionSegment.add(LIEF::ELF::Segment::FLAGS::NONE);
     s_SceVersionSegment.alignment(0x10);
+    s_InputElf.add(s_SceVersionSegment);
 
-    // SCE Dynamic Library Data
-    /*LIEF::ELF::Section s_Section(".sce_special", LIEF::ELF::Section::TYPE::PROGBITS);
-    s_Section.add(LIEF::ELF::Section::FLAGS::ALLOC);
-    s_Section.content(std::vector<uint8_t>());
-    s_Section.alignment(0x4000);*/
+    // SLOP: PT_SCE_PROC_PARAM/PT_SCE_MODULE_PARAM (.sce_process_param/.sce_module_param) are
+    // explicitly out of scope for this section (neither PLAN.md Phase 9 nor IMPLEMENT.md Section 8
+    // mention them) - not attached here, left for a future pass.
 
-    // SCE Process Param
-    LIEF::ELF::Section s_ParamSection;
-    if (s_Config.Type == Config::ExecutableType::Prx) {
-        s_ParamSection = LIEF::ELF::Section(".sce_module_param", static_cast<LIEF::ELF::Section::TYPE>(PT_SCE_MODULE_PARAM));
-    } else if (s_Config.Type == Config::ExecutableType::Eboot) {
-        s_ParamSection = LIEF::ELF::Section(".sce_process_param", static_cast<LIEF::ELF::Section::TYPE>(PT_SCE_PROC_PARAM));
+    // SLOP: real bug, found and fixed while verifying this section - everything above this point
+    // (growing .dynamic to fit ~20 new entries, then adding 3 new PT_LOAD-adjacent segments,
+    // which grows the program header table) shifts the file layout, and LIEF correctly re-lays-out
+    // everything IT understands (.plt/.got.plt/.got included) when that happens - but Section 7
+    // already read .plt/.got.plt/.got's addresses and baked them into s_SceSpecialData (every
+    // DT_SCE_JMPREL/DT_SCE_RELA r_offset) and DT_SCE_PLTGOT's value *before* any of this ran, so
+    // those values go stale exactly the same way the Section-7-internal StubAddress bug did
+    // earlier (PLAN.md/IMPLEMENT.md Section 7) - confirmed empirically: .got.plt/.got both shifted
+    // by exactly +0x1000 in testing, and DT_SCE_PLTGOT was left pointing at the old address.
+    // Fixed by re-reading .got.plt's now-final address here (after every layout-affecting op above
+    // has run) and, if it moved, patching every affected value by the same uniform delta: DT_SCE_
+    // PLTGOT's entry (mutated in place via the reference add() returned, not re-added - re-adding
+    // would grow .dynamic again and shift things a second time) and every r_offset field inside
+    // the already-built DT_SCE_JMPREL/DT_SCE_RELA byte ranges of s_SceSpecialData, then
+    // re-attaching the corrected buffer as PT_SCE_DYNLIBDATA's content (same size, so this last
+    // step doesn't itself trigger another shift). Assumes a single uniform whole-file shift - true
+    // for every case observed so far, not proven true in general (flagged, not asserted).
+    if (const auto s_FinalGotPltBase = s_InputElf.get_section(".got.plt")->virtual_address(); s_FinalGotPltBase != s_GotPltBase) {
+        const int64_t s_VaShift = static_cast<int64_t>(s_FinalGotPltBase) - static_cast<int64_t>(s_GotPltBase);
+
+        if (g_Verbose)
+            std::cout << std::format("{}info: .got.plt moved from 0x{:x} to 0x{:x} while attaching segments/dynamic entries - patching {} DT_SCE_PLTGOT/JMPREL/RELA by 0x{:x}.{}",
+                KINFO, s_GotPltBase, s_FinalGotPltBase, KWARN, s_VaShift, KNRM) << std::endl;
+
+        s_AttachedPltGotEntry.value(s_FinalGotPltBase);
+
+        const auto s_PatchRelaRange = [&](std::size_t p_Offset, std::size_t p_Size) {
+            for (std::size_t s_EntryOffset = p_Offset; s_EntryOffset < p_Offset + p_Size; s_EntryOffset += sizeof(Elf64Rela)) {
+                Elf64Rela s_Entry{};
+                std::memcpy(&s_Entry, s_SceSpecialData.data() + s_EntryOffset, sizeof(Elf64Rela));
+                s_Entry.r_offset = static_cast<uint64_t>(static_cast<int64_t>(s_Entry.r_offset) + s_VaShift);
+                std::memcpy(s_SceSpecialData.data() + s_EntryOffset, &s_Entry, sizeof(Elf64Rela));
+            }
+        };
+        s_PatchRelaRange(s_JmpRelOffset, s_JmpRelSize);
+        s_PatchRelaRange(s_RelaOffset, s_RelaSize);
+
+        s_AttachedSpecialSegment->content(s_SceSpecialData);
     }
-
 
     // Update the ELF type
     // s_InputElf.set_type(s_ElfType);
-
-
 
     // Save the output elf file
     s_InputElfInfo.GetElfFile().write(s_Config.OutputFilePath);
