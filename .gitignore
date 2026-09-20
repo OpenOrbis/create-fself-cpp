@@ -5,6 +5,7 @@
 *.oelf
 
 /deps/LIEF/
+/deps/json/
 
 /build/**
 /.idea/**

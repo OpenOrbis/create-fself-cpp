@@ -26,12 +26,21 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(LIEF)
 
+# Used to parse the -r/--overrides-path file
+FetchContent_Declare(
+        json
+        GIT_REPOSITORY https://github.com/nlohmann/json.git
+        GIT_TAG v3.11.3
+        SOURCE_DIR ${PROJECT_SOURCE_DIR}/deps/json
+)
+FetchContent_MakeAvailable(json)
+
 add_executable(create_fself_cpp
         Utils.cpp
         ElfInfo.cpp
         main.cpp
 )
 
-target_link_libraries(create_fself_cpp OpenSSL::Crypto LIEF::LIEF)
+target_link_libraries(create_fself_cpp OpenSSL::Crypto LIEF::LIEF nlohmann_json::nlohmann_json)
 
 add_subdirectory(stub_sample)

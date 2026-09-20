@@ -1,15 +1,17 @@
 #include <iostream>
+#include <fstream>
 #include <filesystem>
 #include <format>
+#include <algorithm>
 #include <map>
 #include <random>
 #include <openssl/sha.h>
 #include <argh/argh.h>
+#include <nlohmann/json.hpp>
 #include <LIEF/LIEF.hpp> // #include <LIEF/LIEF.hpp> // https://lief.re/doc/latest/formats/elf/index.html
 
 
 #include "ElfInfo.h"
-#include "ModuleLibraryMapping.h"
 #include "SceHeaders.h"
 #include "Config.h"
 #include "Utils.h"
@@ -39,6 +41,25 @@ struct ReferencedImport {
     std::string Name;
     bool IsFunction;
 };
+
+// SLOP: A -r/--overrides-path entry forcing a specific symbol to resolve to a specific
+// (module, library) instead of the first-found heuristic (see PLAN.md Phase 3).
+struct ImportOverride {
+    std::string Module;
+    std::string Library;
+};
+
+// SLOP: A referenced import fully resolved to the (module, library, NID) that will go into the
+// sce_special buffer (see PLAN.md Phase 3/4).
+struct ResolvedImport {
+    std::string SymbolName;
+    bool IsFunction;
+    std::string Module;
+    std::string Library;
+    std::string Nid;
+};
+
+bool LoadOverrides(const std::filesystem::path& p_Path, std::map<std::string, ImportOverride>& p_Overrides);
 
 std::map<std::string, std::string> g_FunctionModuleMap;
 std::map<std::string, std::vector<std::string>> g_ModuleLibraryMap;
@@ -222,6 +243,40 @@ void ParseInputLibraries(const Config& p_Config, std::vector<std::shared_ptr<Elf
     p_SharedObjectFiles = s_SharedObjectFiles;
 }
 
+// SLOP: Loads the -r/--overrides-path JSON file, e.g.
+// {"sceKernelOpen": {"module": "libkernel", "library": "libkernel"}}
+bool LoadOverrides(const std::filesystem::path& p_Path, std::map<std::string, ImportOverride>& p_Overrides) {
+    std::ifstream s_File(p_Path);
+    if (!s_File) {
+        std::cerr << std::format("{}err: could not open overrides file ({}).{}", KERROR, p_Path.string(), KNRM) << std::endl;
+        return false;
+    }
+
+    nlohmann::json s_Json;
+    try {
+        s_File >> s_Json;
+    } catch (const nlohmann::json::parse_error& p_Error) {
+        std::cerr << std::format("{}err: failed to parse overrides file ({}): {}.{}", KERROR, p_Path.string(), p_Error.what(), KNRM) << std::endl;
+        return false;
+    }
+
+    if (!s_Json.is_object()) {
+        std::cerr << std::format("{}err: overrides file ({}) must be a JSON object.{}", KERROR, p_Path.string(), KNRM) << std::endl;
+        return false;
+    }
+
+    for (const auto& [s_Symbol, s_Entry] : s_Json.items()) {
+        if (!s_Entry.contains("module") || !s_Entry.contains("library")) {
+            std::cerr << std::format("{}err: overrides entry for '{}' is missing 'module' or 'library'.{}", KERROR, s_Symbol, KNRM) << std::endl;
+            return false;
+        }
+
+        p_Overrides[s_Symbol] = ImportOverride{ s_Entry.at("module").get<std::string>(), s_Entry.at("library").get<std::string>() };
+    }
+
+    return true;
+}
+
 // TIP To <b>Run</b> code, press <shortcut actionId="Run"/> or click the <icon src="AllIcons.Actions.Execute"/> icon in the gutter.
 int main(int p_ArgCount, char* p_Args[])
 {
@@ -281,67 +336,34 @@ int main(int p_ArgCount, char* p_Args[])
             std::cout << std::format("\t{} ({}){}", s_Import.Name, s_Import.IsFunction ? "function" : "object", KNRM) << std::endl;
     }
 
-    auto s_NeededLibraries = s_InputElfInfo.GetNeededLibraries(); // Gets the list of the library minus the .so extension
-    std::vector<std::string> s_FilteredNeededLibraries;
+    // SLOP: Load overrides (if any) before resolving imports, so ambiguous symbols can be
+    // user-resolved instead of falling back to the deterministic-but-arbitrary first-found pick.
+    std::map<std::string, ImportOverride> s_Overrides;
+    if (!s_Config.OverridesFilePath.empty()) {
+        if (!LoadOverrides(s_Config.OverridesFilePath, s_Overrides))
+            return -8;
+    }
 
-    // Since we only have library names, we have to figure out which modules they are in
-
-    // Restrict our search list
-    /*std::vector<std::shared_ptr<ElfInfo>> s_FilteredSharedLibraries;
-    for (const auto& s_SharedObjectInfo : s_SharedObjectFiles) {
-        // Get the module name
-        const auto s_ModuleName = s_SharedObjectInfo->GetModuleName(); // TODO: Should this be library name?
-        if (s_ModuleName.empty()) {
-            std::cerr << std::format("{}err: shared object file: ({}) does not have a module name.{}", KERROR, s_SharedObjectInfo->GetFileLocation(), KNRM) << std::endl;
-            continue;
-        }
-
-        if (std::ranges::find(s_NeededLibraries, s_ModuleName) != s_NeededLibraries.end())
-            s_FilteredSharedLibraries.emplace_back(s_SharedObjectInfo);
-    }*/
-
-    // Now we have an entire list of MODULES that contain our required library name
-    // This list may not contain the function we need in said module
-    // An example of this is having 2 libc's, libc.so and libc_setjmp.so
-    // Only one of them contains the actual function that we are looking for so we would need to filter down more
-
-    // Create some lambdas for use later
-    /*auto name_and_module_match = [](const std::shared_ptr<ModuleLibraryMapping> &p_Mapping, const std::string &p_SymbolName, const std::string &p_ModuleName) {
-        return p_Mapping->GetModule() == p_ModuleName && p_Mapping->GetName() == p_SymbolName;
-    };*/
-
-    // Create a new library mapping
-    /*std::vector<std::shared_ptr<ModuleLibraryMapping>> s_ModuleLibraryMappings;
-
-    // Iterate all functions that are in the input elf
-    auto s_InputElfImportedFunctions = s_InputElfInfo.GetImportedFunctions();
-
-    // For each of our functions names in the input elf
-    for (const auto& s_ImportSymbol : s_InputElfImportedFunctions) {
-
-        // Collect every (module, library) that actually defines this symbol before
-        // committing to a mapping. A symbol name alone doesn't guarantee a single
-        // module owns it (e.g. it may be re-declared across libc.so and
-        // libc_setjmp.so, or genuinely exported by more than one module), so we can't
-        // safely create a mapping the moment we see the first textual match.
+    // SLOP: Resolve each referenced import to a single (module, library, NID) by searching every
+    // loaded stub .so directly. There is no DT_NEEDED-based restriction here (unlike the old dead
+    // code this replaces) - a statically-linked input ELF has no DT_NEEDED entries pointing at
+    // our stub libraries in the first place (confirmed empirically against stub_sample).
+    std::vector<ResolvedImport> s_ResolvedImports;
+    for (const auto& s_Import : s_ReferencedImports) {
+        // Collect every stub ElfInfo that actually exports this symbol
         std::vector<std::shared_ptr<ElfInfo>> s_MatchingLibraries;
-
-        for (auto& s_FilteredSharedLibrary : s_FilteredSharedLibraries) {
-            // Functions
-            const auto s_ModuleExportedFunctions = s_FilteredSharedLibrary->GetExportedFunctions();
-            if (std::ranges::find(s_ModuleExportedFunctions, s_ImportSymbol) != s_ModuleExportedFunctions.end())
-                s_MatchingLibraries.emplace_back(s_FilteredSharedLibrary);
-
-            // Data/objects
-            const auto s_SharedObjectObjectSymbols = s_FilteredSharedLibrary->GetExportedObjects();
-            if (std::ranges::find(s_SharedObjectObjectSymbols, s_ImportSymbol) != s_SharedObjectObjectSymbols.end())
-                s_MatchingLibraries.emplace_back(s_FilteredSharedLibrary);
+        for (const auto& s_SharedObjectInfo : s_SharedObjectFiles) {
+            const auto s_Exports = s_Import.IsFunction ? s_SharedObjectInfo->GetExportedFunctions() : s_SharedObjectInfo->GetExportedObjects();
+            if (std::ranges::find(s_Exports, s_Import.Name) != s_Exports.end())
+                s_MatchingLibraries.emplace_back(s_SharedObjectInfo);
         }
 
-        if (s_MatchingLibraries.empty())
+        if (s_MatchingLibraries.empty()) {
+            std::cerr << std::format("{}warn: {} is referenced but was not found in any library on the -l path; it will be omitted.{}", KWARN, s_Import.Name, KNRM) << std::endl;
             continue;
+        }
 
-        // Determine how many distinct modules claim this symbol
+        // Determine distinct candidate modules
         std::vector<std::string> s_CandidateModules;
         for (const auto& s_Lib : s_MatchingLibraries) {
             const auto s_ModuleName = s_Lib->GetModuleName();
@@ -349,116 +371,128 @@ int main(int p_ArgCount, char* p_Args[])
                 s_CandidateModules.emplace_back(s_ModuleName);
         }
 
-        if (s_CandidateModules.size() > 1) {
-            std::cout << std::format("{}warn: {} is defined in {} different modules, using '{}'.{}",
-                KWARN, s_ImportSymbol, s_CandidateModules.size(), s_CandidateModules.front(), KNRM) << std::endl;
+        std::string s_ChosenModule;
+        std::string s_ChosenLibrary;
+
+        if (const auto s_OverrideIt = s_Overrides.find(s_Import.Name); s_OverrideIt != s_Overrides.end()) {
+            s_ChosenModule = s_OverrideIt->second.Module;
+            s_ChosenLibrary = s_OverrideIt->second.Library;
+
+            const auto s_Found = std::ranges::find_if(s_MatchingLibraries, [&](const auto& p_Lib) {
+                return p_Lib->GetModuleName() == s_ChosenModule && p_Lib->GetLibraryName() == s_ChosenLibrary;
+            });
+
+            if (s_Found == s_MatchingLibraries.end()) {
+                std::cerr << std::format("{}err: override for {} points at module '{}' library '{}', which does not export it.{}",
+                    KERROR, s_Import.Name, s_ChosenModule, s_ChosenLibrary, KNRM) << std::endl;
+                return -9;
+            }
+        } else {
+            if (s_CandidateModules.size() > 1) {
+                std::ranges::sort(s_CandidateModules);
+                std::cout << std::format("{}warn: {} is defined in {} different modules, using '{}'. Use -r/--overrides-path to choose explicitly.{}",
+                    KWARN, s_Import.Name, s_CandidateModules.size(), s_CandidateModules.front(), KNRM) << std::endl;
+            }
+
+            s_ChosenModule = s_CandidateModules.front();
+
+            // Narrow to libraries within the chosen module, then pick deterministically -
+            // don't depend on filesystem iteration order from LoadLibraries.
+            std::vector<std::string> s_CandidateLibraries;
+            for (const auto& s_Lib : s_MatchingLibraries) {
+                if (s_Lib->GetModuleName() != s_ChosenModule)
+                    continue;
+
+                if (!std::ranges::contains(s_CandidateLibraries, s_Lib->GetLibraryName()))
+                    s_CandidateLibraries.emplace_back(s_Lib->GetLibraryName());
+            }
+            std::ranges::sort(s_CandidateLibraries);
+            s_ChosenLibrary = s_CandidateLibraries.front();
         }
 
-        // Pick the first module that claims this symbol as the canonical one; only
-        // libraries belonging to that module become candidates for the mapping.
-        // TODO: this is a first-found heuristic - revisit once overrides (see -r/--overrides-path) are honored.
-        const auto& s_ChosenModule = s_CandidateModules.front();
-
-        auto s_Mapping = std::make_shared<ModuleLibraryMapping>(s_ImportSymbol, s_ChosenModule);
-        for (const auto& s_Lib : s_MatchingLibraries) {
-            if (s_Lib->GetModuleName() != s_ChosenModule)
-                continue;
-
-            if (g_Verbose)
-                std::cout << std::format("{}info: found {} in Module: ({}) Library ({}).{}", KINFO, s_ImportSymbol, s_Lib->GetModuleName(), s_Lib->GetLibraryName(), KNRM) << std::endl;
-
-            s_Mapping->GetLibraries().emplace_back(s_Lib);
-        }
-
-        // Exactly one mapping is ever created per unique import symbol, so there is no
-        // way for the same symbol to appear twice in s_ModuleLibraryMappings.
-        s_ModuleLibraryMappings.emplace_back(std::move(s_Mapping));
-    }
-
-    // Before we start generating, we want to do some basic sanity checks
-    std::shared_ptr<ModuleLibraryMapping> s_FoundLibKernel;
-    std::vector<std::string> s_FoundLibKernels;
-    auto s_LibKernelCount = 0;
-    for (const auto& s_Mapping : s_ModuleLibraryMappings) {
-        auto s_ModuleName = s_Mapping->GetModule();
-
-        std::transform(s_ModuleName.begin(), s_ModuleName.end(), s_ModuleName.begin(), [](unsigned char c) {
-            return std::tolower(c);
+        const auto s_LibraryInfoIt = std::ranges::find_if(s_MatchingLibraries, [&](const auto& p_Lib) {
+            return p_Lib->GetModuleName() == s_ChosenModule && p_Lib->GetLibraryName() == s_ChosenLibrary;
         });
 
-        // Check to see if this specific libkernel string was found before
-        if (std::ranges::find(s_FoundLibKernels, s_ModuleName) != s_FoundLibKernels.end())
-            continue;
+        const auto s_Nid = (*s_LibraryInfoIt)->GetNidForSymbol(s_Import.Name);
+        if (!s_Nid) {
+            std::cerr << std::format("{}err: could not read NID for {} from module '{}' library '{}'.{}",
+                KERROR, s_Import.Name, s_ChosenModule, s_ChosenLibrary, KNRM) << std::endl;
+            return -10;
+        }
 
-        if (s_ModuleName.starts_with("libkernel"))
-            s_LibKernelCount++;
+        if (g_Verbose)
+            std::cout << std::format("{}info: {} resolved to module '{}' library '{}' nid '{}'.{}", KINFO, s_Import.Name, s_ChosenModule, s_ChosenLibrary, *s_Nid, KNRM) << std::endl;
 
-        s_FoundLibKernels.emplace_back(s_ModuleName);
-        s_FoundLibKernel = s_Mapping;
+        s_ResolvedImports.push_back({ s_Import.Name, s_Import.IsFunction, s_ChosenModule, s_ChosenLibrary, *s_Nid });
     }
 
-    if (s_LibKernelCount > 1) {
+    // SLOP: Sanity checks - exactly one libkernel* module (a module with multiple libraries,
+    // e.g. libkernel + libkernel_pre250mmap, is still one module and does not trip this), warn
+    // if no libkernel/libc found.
+    std::vector<std::string> s_EncounteredModules;
+    for (const auto& s_Resolved : s_ResolvedImports) {
+        if (!std::ranges::contains(s_EncounteredModules, s_Resolved.Module))
+            s_EncounteredModules.emplace_back(s_Resolved.Module);
+    }
+
+    std::vector<std::string> s_LibKernelModules;
+    for (const auto& s_ModuleName : s_EncounteredModules) {
+        auto s_Lower = s_ModuleName;
+        std::ranges::transform(s_Lower, s_Lower.begin(), [](unsigned char c) { return std::tolower(c); });
+        if (s_Lower.starts_with("libkernel"))
+            s_LibKernelModules.emplace_back(s_ModuleName);
+    }
+
+    if (s_LibKernelModules.size() > 1) {
         std::cerr << std::format("{}err: you cannot link 2 kinds of libkernel into the same project.{}", KERROR, KNRM) << std::endl;
         return -5;
     }
 
-    // Check to see if any libkernel was found
-    if (s_FoundLibKernel == nullptr) {
+    if (s_LibKernelModules.empty())
         std::cout << std::format("{}warn: no libkernel was found.{}", KWARN, KNRM) << std::endl;
-    }
 
-    // This is cooked, but this is discrete ordering of libkernel*, and libc.
-    std::shared_ptr<ModuleLibraryMapping> s_FoundLibc;
-    auto s_LibCIt = std::ranges::find_if(s_ModuleLibraryMappings, [&](std::shared_ptr<ModuleLibraryMapping> p_Mapping) {
-        auto s_ModuleName = p_Mapping->GetModule();
-
-        // TODO: Ensure this captures all of the libc variants
-        return s_ModuleName == "libc";
-    });
-
-    if (s_LibCIt == s_ModuleLibraryMappings.end()) {
+    const auto s_LibcIt = std::ranges::find(s_EncounteredModules, "libc");
+    if (s_LibcIt == s_EncounteredModules.end())
         std::cout << std::format("{}warn: no libc was found.{}", KWARN, KNRM) << std::endl;
-    } else {
-        s_FoundLibc = *s_LibCIt;
-    }
 
-    std::vector<std::shared_ptr<ModuleLibraryMapping>> s_RemainingLibraries;
-
-    for (auto& s_Mapping : s_ModuleLibraryMappings) {
-        // Skip if it's the found libkernel, or libc
-        if ((s_FoundLibc != nullptr && s_Mapping == s_FoundLibc) || (s_FoundLibKernel != nullptr && s_Mapping == s_FoundLibKernel))
-            continue;
-
-        s_RemainingLibraries.push_back(s_Mapping);
-    }
-
-    std::vector<std::shared_ptr<ModuleLibraryMapping>> s_SortedLibraryMappings;
-    // Insert libkernel first, then libc second
-    if (s_FoundLibc != nullptr)
-        s_SortedLibraryMappings.insert(s_SortedLibraryMappings.begin(), s_FoundLibc);
-
-    if (s_FoundLibKernel != nullptr)
-        s_SortedLibraryMappings.insert(s_SortedLibraryMappings.begin(), s_FoundLibKernel);
-
-    // Add all remaining libraries
-    for (auto& s_Mapping : s_RemainingLibraries)
-        s_SortedLibraryMappings.emplace_back(s_Mapping);
-
+    // SLOP: Order modules libkernel-first, libc-second, remaining modules in first-encountered
+    // order; libraries follow the first module they belong to, in first-encountered order.
     std::vector<std::string> s_ModuleOrder;
-    for (auto& s_Mapping : s_SortedLibraryMappings) {
-        auto s_ModuleName = s_Mapping->GetModule();
+    if (!s_LibKernelModules.empty())
+        s_ModuleOrder.emplace_back(s_LibKernelModules.front());
 
-        if (std::ranges::contains(s_ModuleOrder, s_ModuleName))
-            continue;
+    if (s_LibcIt != s_EncounteredModules.end() && !std::ranges::contains(s_ModuleOrder, *s_LibcIt))
+        s_ModuleOrder.emplace_back(*s_LibcIt);
 
-        s_ModuleOrder.emplace_back(s_ModuleName);
+    for (const auto& s_ModuleName : s_EncounteredModules) {
+        if (!std::ranges::contains(s_ModuleOrder, s_ModuleName))
+            s_ModuleOrder.emplace_back(s_ModuleName);
     }
 
-    // GenerateDynamicLibraryTable(ref s_InputElf, s_ModuleOrder, s_SortedLibraryMappings, []);
-*/
-    for (const auto& s_ImportedFunction : s_InputElfInfo.GetImportedFunctions()) {
+    std::vector<std::string> s_LibraryOrder;
+    for (const auto& s_ModuleName : s_ModuleOrder) {
+        for (const auto& s_Resolved : s_ResolvedImports) {
+            if (s_Resolved.Module != s_ModuleName)
+                continue;
 
+            if (!std::ranges::contains(s_LibraryOrder, s_Resolved.Library))
+                s_LibraryOrder.emplace_back(s_Resolved.Library);
+        }
     }
+
+    if (g_Verbose) {
+        std::cout << KINFO << "info: module order:";
+        for (const auto& s_ModuleName : s_ModuleOrder)
+            std::cout << " " << s_ModuleName;
+        std::cout << KNRM << std::endl;
+
+        std::cout << KINFO << "info: library order:";
+        for (const auto& s_LibraryName : s_LibraryOrder)
+            std::cout << " " << s_LibraryName;
+        std::cout << KNRM << std::endl;
+    }
+
     // Hold the final data
     std::vector<uint8_t> s_SceSpecialData;
 
