@@ -155,8 +155,12 @@ bool ParseConfig(const argh::parser &p_ArgParser, Config& p_Config) {
 
     // Get the optional project name
     if (!(p_ArgParser({"-p", "--project-name"}) >> s_ProjectName)) {
-        std::cerr << std::format("{}info: no project name specified, defaulting to file name.{}", KINFO, KNRM) << std::endl;
-        s_ProjectName = "OpenOrbisProject"; // TODO: Implement
+#if defined(CDEBUG)
+        s_ProjectName = "OpenOrbisProject";
+#else
+        s_ProjectName = std::filesystem::path(s_OutputFilePath).stem().string();
+#endif
+        std::cerr << std::format("{}info: no project name specified, defaulting to '{}'.{}", KINFO, s_ProjectName, KNRM) << std::endl;
     }
 
     p_Config.InputFilePath = s_InputFilePath;
@@ -497,7 +501,11 @@ int main(int p_ArgCount, char* p_Args[])
     std::vector<uint8_t> s_SceSpecialData;
 
     // Generate a new fingerprint
-    auto s_Fingerprint = std::string("OPENORBIS-HOMEBREW-ROCKS"); // GenerateFingerprint();
+#if defined(CDEBUG)
+    auto s_Fingerprint = std::string("OPENORBIS-HOMEBREW-ROCKS"); // exactly 0x18 bytes, no padding needed
+#else
+    auto s_Fingerprint = Utils::GenerateFingerprint();
+#endif
 
     /*
      *dynlibdata based on elfs
@@ -517,7 +525,6 @@ int main(int p_ArgCount, char* p_Args[])
      */
 
     // NOTE: Fingerprint size should be 0x18 (24)
-    // In BF4, this is 20 bytes + 4 zero's, then a null terminator
 
     // Add the fingerprint to our final dynamic library data
     Utils::WriteToBuffer(s_SceSpecialData, s_Fingerprint.data(), s_Fingerprint.size());
@@ -525,196 +532,104 @@ int main(int p_ArgCount, char* p_Args[])
     // Align to 8 bytes
     Utils::Align(s_SceSpecialData, 8);
 
-    // Save the start of the module list
+    // SLOP: DT_SCE_STRTAB points at this offset (the leading empty string below) - every
+    // NameOffset field built in later sections is relative to it, not to the segment start
+    // (confirmed against the reference OELF, see PLAN.md ground-truth point 6).
     const auto s_ModuleListStartOffset = s_SceSpecialData.size();
 
     // Hold module list data (each module name + .prx)
     std::vector<uint8_t> s_ModuleListData;
-    std::map<std::string, uint64_t> s_ModuleListOffsets; // ModuleName, Offset
+    std::map<std::string, uint64_t> s_ModuleListOffsets; // ModuleName, Offset (within s_SceSpecialData)
 
-    // Hold library list data (library name, no extension)
-    std::vector<uint8_t> s_LibraryListData;
-    std::map<std::string, uint64_t> s_LibraryListOffsets;
+    for (const auto& s_ModuleName : s_ModuleOrder) {
+        // Track this for later - the DT_NEEDED rewrite points here (Section 5/6)
+        s_ModuleListOffsets.insert_or_assign(s_ModuleName, s_ModuleListStartOffset + 1 + s_ModuleListData.size());
 
-    // List of libraries in order
-    std::vector<std::string> s_ParsedLibraryOrder;
-
-    // Track the DT_SCE_IMPORT_LIB and DT_SCE_IMPORT_LIB_ATTR's
-    std::vector<LIEF::ELF::DynamicEntry> s_SceImportEntries;
-
-    // Track the DT_SCE_NEEDED_MODULE
-    std::vector<LIEF::ELF::DynamicEntry> s_SceNeededModules;
-/*
-    // Iterate each of the modules and create the table
-    for (auto& s_ModuleNameWithoutExtension : s_ModuleOrder) {
-        auto s_ModuleNameWithExtension = s_ModuleNameWithoutExtension + ".prx";
-
-        // Track this for later for our DT_SCE_IMPORT_LIB
-        s_ModuleListOffsets.insert_or_assign(s_ModuleNameWithoutExtension, s_ModuleListData.size());
-
-        // Add the data to our range
+        auto s_ModuleNameWithExtension = s_ModuleName + ".prx";
         Utils::WriteToBuffer(s_ModuleListData, s_ModuleNameWithExtension.data(), s_ModuleNameWithExtension.size());
-
-        // Add null terminator in between entries
         s_ModuleListData.push_back(0);
-
-        // For each library in this module we will do the same thing
-        for (auto& s_Mapping : s_SortedLibraryMappings) {
-            // Get the current module name
-            const auto s_ModuleName = s_Mapping->GetModule();
-
-            // Skip anything that isn't this module name
-            if (s_ModuleName != s_ModuleNameWithoutExtension)
-                continue;
-
-            // Iterate each library
-            for (const auto& s_Library : s_Mapping->GetLibraries()) {
-                // Get the library name
-                const auto s_LibraryName = s_Library->GetLibraryName();
-
-                // Check if this library has already been added
-                if (std::ranges::find(s_ParsedLibraryOrder, s_LibraryName) != s_ParsedLibraryOrder.end())
-                    continue;
-
-                // Add our library order for index later
-                s_ParsedLibraryOrder.emplace_back(s_LibraryName);
-
-                // Add the library string table
-                s_LibraryListOffsets.insert_or_assign(s_LibraryName, s_LibraryListData.size());
-
-                Utils::WriteToBuffer(s_LibraryListData, s_LibraryName.data(), s_LibraryName.size());
-                s_LibraryListData.push_back(0);
-            }
-        }
     }
 
-    // A starting zero
+    // SLOP: Bare-name table (no .prx) - one entry per module name and per library name, deduped
+    // across both, since DT_SCE_NEEDED_MODULE and DT_SCE_IMPORT_LIB's NameOffset fields both point
+    // in here (PLAN.md ground-truth point 6). When a module's own name differs from every library
+    // it uses (e.g. module libkernel importing only from library libkernel_pre250mmap), both
+    // strings end up written separately - the single-library-per-module reference sample couldn't
+    // confirm this case, so this is the conservative superset that covers it.
+    std::vector<uint8_t> s_LibraryListData;
+    std::map<std::string, uint64_t> s_BareNameOffsets; // ModuleName or LibraryName, Offset (within s_SceSpecialData)
+
+    // A starting zero (the empty string DT_SCE_STRTAB points at)
     s_SceSpecialData.push_back(0);
 
     // Add the module list data
     Utils::WriteToBuffer(s_SceSpecialData, s_ModuleListData.data(), s_ModuleListData.size());
 
-    // Add the library list data
+    // Add the bare-name table
     auto s_LibraryListStartOffset = s_SceSpecialData.size();
+    for (const auto& s_ModuleName : s_ModuleOrder) {
+        if (s_BareNameOffsets.contains(s_ModuleName))
+            continue;
+
+        s_BareNameOffsets.insert_or_assign(s_ModuleName, s_LibraryListStartOffset + s_LibraryListData.size());
+        Utils::WriteToBuffer(s_LibraryListData, s_ModuleName.data(), s_ModuleName.size());
+        s_LibraryListData.push_back(0);
+    }
+    for (const auto& s_LibraryName : s_LibraryOrder) {
+        if (s_BareNameOffsets.contains(s_LibraryName))
+            continue;
+
+        s_BareNameOffsets.insert_or_assign(s_LibraryName, s_LibraryListStartOffset + s_LibraryListData.size());
+        Utils::WriteToBuffer(s_LibraryListData, s_LibraryName.data(), s_LibraryName.size());
+        s_LibraryListData.push_back(0);
+    }
     Utils::WriteToBuffer(s_SceSpecialData, s_LibraryListData.data(), s_LibraryListData.size());
+
+    // SLOP: Absolute path to the input ELF, forward-slash-normalized to match the reference
+    // toolchain's output even on Windows (Config.InputFilePath is whatever the user typed on -i).
+    auto s_AbsoluteInputPath = std::filesystem::absolute(s_Config.InputFilePath).string();
+    std::ranges::replace(s_AbsoluteInputPath, '\\', '/');
 
     // Add the file path
     auto s_FilePathStartOffset = s_SceSpecialData.size();
-    Utils::WriteToBuffer(s_SceSpecialData, s_Config.InputFilePath.data(), s_Config.InputFilePath.size());
+    Utils::WriteToBuffer(s_SceSpecialData, s_AbsoluteInputPath.data(), s_AbsoluteInputPath.size());
     s_SceSpecialData.push_back(0);
 
     // Add the project name
+    auto s_ProjectNameStartOffset = s_SceSpecialData.size();
     Utils::WriteToBuffer(s_SceSpecialData, s_Config.ProjectName.data(), s_Config.ProjectName.size());
     s_SceSpecialData.push_back(0);
+
+    // SLOP: Group resolved imports by library (itself already module-grouped via s_LibraryOrder)
+    // so the NID table below is written in the same module/library order as the lists above.
+    // Section 6/7's DT_SCE_SYMTAB reuses this exact order.
+    std::vector<ResolvedImport> s_OrderedResolvedImports;
+    for (const auto& s_LibraryName : s_LibraryOrder) {
+        for (const auto& s_Resolved : s_ResolvedImports) {
+            if (s_Resolved.Library == s_LibraryName)
+                s_OrderedResolvedImports.push_back(s_Resolved);
+        }
+    }
 
     // Hold NID data <nid>#<library id>#<module id>
     std::vector<uint8_t> s_ImportIdData;
 
-    // TODO: BUG: There is an issue where _init_env shows up twice, even though it's only there once
-    // There's something broken in the logic below.
-    // You may just want to re-write it cleanly
+    for (const auto& s_Resolved : s_OrderedResolvedImports) {
+        const auto s_ModuleIndexIt = std::ranges::find(s_ModuleOrder, s_Resolved.Module);
+        const auto s_ModuleIndex = static_cast<std::size_t>(s_ModuleIndexIt - s_ModuleOrder.begin());
 
-    // Iterate each of the symbol mappings and handle overrides
-    for (const auto& s_Mapping : s_SortedLibraryMappings) {
+        const auto s_LibraryIndexIt = std::ranges::find(s_LibraryOrder, s_Resolved.Library);
+        const auto s_LibraryIndex = static_cast<std::size_t>(s_LibraryIndexIt - s_LibraryOrder.begin());
 
-        // Set the symbol, module, library names
-        auto s_SymbolName = s_Mapping->GetName();
-        auto s_ModuleName = s_Mapping->GetModule();
-        auto s_LibraryName = s_Mapping->GetLibraries()[0]->GetLibraryName();
+        // The index into the library list starts at 0, and the index into the module list starts at 1
+        const auto s_ModuleIndexEncoded = Utils::EncodeIndex(static_cast<uint32_t>(s_ModuleIndex + 1));
+        const auto s_LibraryIndexEncoded = Utils::EncodeIndex(static_cast<uint32_t>(s_LibraryIndex));
 
-        // TODO: Check to see if there are any overrides for this symbol
-
-        // Get the module index by name
-        auto s_ModuleIndexIt = std::ranges::find(s_ModuleOrder, s_ModuleName);
-        auto s_ModuleIndex = (s_ModuleIndexIt == s_ModuleOrder.end()) ? std::string::npos : static_cast<std::size_t>(s_ModuleIndexIt - s_ModuleOrder.begin());
-        if (s_ModuleIndex == std::string::npos) {
-            std::cerr << std::format("{}err: {} doesn't exist in module order.{}", KERROR, s_ModuleName, KNRM) << std::endl;
-            return -6;
-        }
-
-        // Get the library index by name
-        auto s_LibraryIndexIt = std::ranges::find(s_ParsedLibraryOrder, s_LibraryName);
-        auto s_LibraryIndex = s_LibraryIndexIt == s_ParsedLibraryOrder.end() ? std::string::npos : static_cast<std::size_t>(s_LibraryIndexIt - s_ParsedLibraryOrder.begin());
-        if (s_LibraryIndex == std::string::npos) {
-            std::cerr << std::format("{}err: {} initial library does exist in library order.{}", KERROR, s_ModuleName, KNRM) << std::endl;
-            return -7;
-        }
-
-        // The indexes into the library list start at index 0, and the indexes into the module list start at index 1
-
-        // Get the module index encoded (it starts at 1 for some odd reason)
-        auto s_ModuleIndexEncoded = Utils::EncodeIndex(s_ModuleIndex + 1);
-
-        // Get the library index encoded (starts at 0)
-        auto s_LibraryIndexEncoded = Utils::EncodeIndex(s_LibraryIndex);
-
-        // Get the import (NID) name
-        std::string s_ImportIdName = s_Mapping->GetName();
-        auto s_ImportId = Utils::EncodeName(s_ImportIdName);
-
-        // Create the final chain
-        auto s_FinalOutput = std::format("{}#{}#{}", s_ImportId, s_LibraryIndexEncoded, s_ModuleIndexEncoded);
+        auto s_FinalOutput = std::format("{}#{}#{}", s_Resolved.Nid, s_LibraryIndexEncoded, s_ModuleIndexEncoded);
 
         // Add to our import id table, with null terminator
         Utils::WriteToBuffer(s_ImportIdData, s_FinalOutput.data(), s_FinalOutput.size());
         s_ImportIdData.push_back(0);
-
-        // The upper 32-bits should contain the module index multiplied by 0x10000 with 0x1 added.
-        // The lower 32-bits should contain the offset of the module string in the string table that corresponds to the library.
-        if (!s_ModuleListOffsets.contains(s_ModuleName))
-            throw std::exception();
-
-        auto s_ModuleNameOffset = s_ModuleListOffsets[s_ModuleName];
-
-        if (!s_LibraryListOffsets.contains(s_LibraryName))
-            throw std::exception();
-
-        auto s_LibraryNameOffset = s_LibraryListOffsets[s_LibraryName];
-
-        SceModuleInfo s_ModuleInfo =
-        {
-            .NameOffset = static_cast<uint32_t>(s_ModuleListStartOffset + s_ModuleNameOffset),
-            .VersionMinor = 1,
-            .VersionMajor = 1,
-            .Id = static_cast<uint16_t>(s_ModuleIndex + 1)
-        };
-
-        // TODO: Fix this shit
-        LIEF::ELF::DynamicEntry s_SceNeededModule;
-        s_SceNeededModule.tag(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_NEEDED_MODULE));
-        s_SceNeededModule.value(s_ModuleInfo.Value);
-
-        if (std::ranges::find_if(s_SceNeededModules, [&](const auto& p_Dyn) {
-            return p_Dyn.tag() == s_SceNeededModule.tag() && p_Dyn.value() == s_SceNeededModule.value();
-        }) == s_SceNeededModules.end())
-            s_SceNeededModules.push_back(s_SceNeededModule);
-
-
-        // Create a new library info (which will fit inside d_ptr)
-        SceLibraryInfo s_LibraryInfo =
-        {
-            .NameOffset = static_cast<uint32_t>(s_LibraryNameOffset),
-            .Version = 1,
-            .Id = static_cast<uint16_t>(s_LibraryIndex + 1)
-        };
-
-        LIEF::ELF::DynamicEntry s_SceImportLib;
-        s_SceImportLib.tag(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_IMPORT_LIB));
-        s_SceImportLib.value(s_LibraryInfo.Value);
-
-        SceLibAttribute s_SceImportLibAttribute =
-            {
-            .Attribute = 0x9,
-            .Alignment = 0x0,
-            .Id = static_cast<uint16_t>(s_LibraryIndex + 1)
-        };
-
-        LIEF::ELF::DynamicEntry s_SceImportLibAttr;
-        s_SceImportLibAttr.tag(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_IMPORT_LIB_ATTR));
-        s_SceImportLibAttr.value(s_SceImportLibAttribute.Value);
-
-        s_SceImportEntries.push_back(s_SceImportLib);
-        s_SceImportEntries.push_back(s_SceImportLibAttr);
     }
 
     // Write our nid table
@@ -729,6 +644,76 @@ int main(int p_ArgCount, char* p_Args[])
 
     // After the end of dynstr align by 8
     Utils::Align(s_SceSpecialData, 8);
+
+    // SLOP: Per-item DT_SCE_* dynamic entries (PLAN.md Phase 6). All NameOffset fields are
+    // STRTAB-relative, i.e. relative to s_ModuleListStartOffset (== DT_SCE_STRTAB's value).
+
+    // DT_SCE_NEEDED_MODULE - one per module, in module order
+    std::vector<LIEF::ELF::DynamicEntry> s_SceNeededModules;
+    for (std::size_t s_ModuleIndex = 0; s_ModuleIndex < s_ModuleOrder.size(); ++s_ModuleIndex) {
+        const auto& s_ModuleName = s_ModuleOrder[s_ModuleIndex];
+
+        SceModuleInfo s_ModuleInfo = {
+            .NameOffset = static_cast<uint32_t>(s_BareNameOffsets[s_ModuleName] - s_ModuleListStartOffset),
+            .VersionMinor = 1,
+            .VersionMajor = 1,
+            .Id = static_cast<uint16_t>(s_ModuleIndex + 1)
+        };
+
+        s_SceNeededModules.emplace_back(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_NEEDED_MODULE), s_ModuleInfo.Value);
+    }
+
+    // DT_SCE_IMPORT_LIB / DT_SCE_IMPORT_LIB_ATTR - one pair per library, in library order.
+    // Library index is 0-based (confirmed against the reference OELF - PLAN.md ground-truth
+    // point 7; the original dead code's "+1" here was a bug).
+    std::vector<LIEF::ELF::DynamicEntry> s_SceImportEntries;
+    for (std::size_t s_LibraryIndex = 0; s_LibraryIndex < s_LibraryOrder.size(); ++s_LibraryIndex) {
+        const auto& s_LibraryName = s_LibraryOrder[s_LibraryIndex];
+
+        SceLibraryInfo s_LibraryInfo = {
+            .NameOffset = static_cast<uint32_t>(s_BareNameOffsets[s_LibraryName] - s_ModuleListStartOffset),
+            .Version = 1,
+            .Id = static_cast<uint16_t>(s_LibraryIndex)
+        };
+        s_SceImportEntries.emplace_back(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_IMPORT_LIB), s_LibraryInfo.Value);
+
+        SceLibAttribute s_SceImportLibAttribute = {
+            .Attribute = 0x9,
+            .Alignment = 0x0,
+            .Id = static_cast<uint16_t>(s_LibraryIndex)
+        };
+        s_SceImportEntries.emplace_back(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_IMPORT_LIB_ATTR), s_SceImportLibAttribute.Value);
+    }
+
+    // DT_NEEDED (standard tag) - one per module, value = STRTAB-relative offset of its <name>.prx
+    // string. Reuses DT_SCE_STRTAB as its string base since there's no separate standard .dynstr
+    // in the finished OELF (PLAN.md ground-truth point 6). These replace whatever DT_NEEDED
+    // entries the input ELF originally had (from whatever it was linked against before SCE
+    // processing) - Section 9 splices them into the output ELF's .dynamic section.
+    std::vector<LIEF::ELF::DynamicEntry> s_NeededEntries;
+    for (const auto& s_ModuleName : s_ModuleOrder) {
+        s_NeededEntries.emplace_back(LIEF::ELF::DynamicEntry::TAG::NEEDED, s_ModuleListOffsets[s_ModuleName] - s_ModuleListStartOffset);
+    }
+
+    if (g_Verbose) {
+        for (std::size_t s_Index = 0; s_Index < s_SceNeededModules.size(); ++s_Index) {
+            SceModuleInfo s_Decoded{ .Value = s_SceNeededModules[s_Index].value() };
+            std::cout << std::format("{}info: DT_SCE_NEEDED_MODULE[{}] NameOffset=0x{:x} Version={}.{} Id={}.{}",
+                KINFO, s_Index, s_Decoded.NameOffset, s_Decoded.VersionMajor, s_Decoded.VersionMinor, s_Decoded.Id, KNRM) << std::endl;
+        }
+
+        for (std::size_t s_Index = 0; s_Index < s_SceImportEntries.size(); s_Index += 2) {
+            SceLibraryInfo s_DecodedLib{ .Value = s_SceImportEntries[s_Index].value() };
+            SceLibAttribute s_DecodedAttr{ .Value = s_SceImportEntries[s_Index + 1].value() };
+            std::cout << std::format("{}info: DT_SCE_IMPORT_LIB[{}] NameOffset=0x{:x} Version={} Id={}, DT_SCE_IMPORT_LIB_ATTR Attribute=0x{:x} Id={}{}",
+                KINFO, s_Index / 2, s_DecodedLib.NameOffset, s_DecodedLib.Version, s_DecodedLib.Id, s_DecodedAttr.Attribute, s_DecodedAttr.Id, KNRM) << std::endl;
+        }
+
+        for (std::size_t s_Index = 0; s_Index < s_NeededEntries.size(); ++s_Index) {
+            std::cout << std::format("{}info: DT_NEEDED[{}] (module '{}') value=0x{:x}{}",
+                KINFO, s_Index, s_ModuleOrder[s_Index], s_NeededEntries[s_Index].value(), KNRM) << std::endl;
+        }
+    }
 
     /*
      *  Now we must enter .dynamic entries for all of the SCE stuff
@@ -834,12 +819,33 @@ int main(int p_ArgCount, char* p_Args[])
     LIEF::ELF::DynamicEntry s_SceRelaEntEntry(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_RELAENT), 0);
     LIEF::ELF::DynamicEntry s_SceSymEntEntry(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_SYMENT), 0);
 
-    LIEF::ELF::DynamicEntry s_SceModuleInfoEntry(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_MODULE_INFO), 0);
+    // SLOP: DT_SCE_MODULE_INFO describes the module being built itself ("self"), not any needed
+    // module - self is always id 0 (PLAN.md ground-truth point 8).
+    SceModuleInfo s_SelfModuleInfo = {
+        .NameOffset = static_cast<uint32_t>(s_ProjectNameStartOffset - s_ModuleListStartOffset),
+        .VersionMinor = 1,
+        .VersionMajor = 1,
+        .Id = 0
+    };
+    LIEF::ELF::DynamicEntry s_SceModuleInfoEntry(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_MODULE_INFO), s_SelfModuleInfo.Value);
+
+    // 0 confirmed for a plain executable against the reference OELF; the PRX value is not yet
+    // confirmed (no PRX reference sample was available - PLAN.md/IMPLEMENT.md open item).
     LIEF::ELF::DynamicEntry s_SceModuleAttrEntry(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_MODULE_ATTR), 0);
 
-    LIEF::ELF::DynamicEntry s_SceFileNameEntry(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_FILENAME), 0);
+    LIEF::ELF::DynamicEntry s_SceFileNameEntry(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_FILENAME), s_FilePathStartOffset - s_ModuleListStartOffset);
 
+    // Always the constant 0 - a presence marker, not a pointer (the fingerprint bytes live at the
+    // fixed start of the region, offset 0 - PLAN.md ground-truth point 8).
     LIEF::ELF::DynamicEntry s_SceFingerprintEntry(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_FINGERPRINT), 0);
+
+    if (g_Verbose) {
+        std::cout << std::format("{}info: DT_SCE_MODULE_INFO NameOffset=0x{:x} Version={}.{} Id={}{}",
+            KINFO, s_SelfModuleInfo.NameOffset, s_SelfModuleInfo.VersionMajor, s_SelfModuleInfo.VersionMinor, s_SelfModuleInfo.Id, KNRM) << std::endl;
+        std::cout << std::format("{}info: DT_SCE_MODULE_ATTR value=0x{:x}{}", KINFO, s_SceModuleAttrEntry.value(), KNRM) << std::endl;
+        std::cout << std::format("{}info: DT_SCE_FILENAME NameOffset=0x{:x}{}", KINFO, s_SceFileNameEntry.value(), KNRM) << std::endl;
+        std::cout << std::format("{}info: DT_SCE_FINGERPRINT value=0x{:x}{}", KINFO, s_SceFingerprintEntry.value(), KNRM) << std::endl;
+    }
 /*
 #if defined(CDEBUG)
     std::ofstream("importiddata.bin", std::ios::binary).write(reinterpret_cast<const char*>(s_ImportIdData.data()), static_cast<std::streamsize>(s_ImportIdData.size()));

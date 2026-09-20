@@ -93,7 +93,10 @@ typedef struct _SceLibraryInfo {
 typedef struct _SceLibAttribute {
     union {
         uint64_t Value;
-        struct {
+        // packed: natural alignment would pad Alignment to a 4-byte boundary, pushing Id to
+        // offset 8 - outside Value's 8 bytes entirely (confirmed empirically: sizeof() was 16,
+        // not 8, silently dropping Id on both encode and decode).
+        struct __attribute__((packed)) {
             uint16_t Attribute;
             uint32_t Alignment;
             uint16_t Id;
