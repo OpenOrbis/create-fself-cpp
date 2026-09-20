@@ -4,9 +4,18 @@ set(STUB_TOOL_GEN_DIR /media/data/Other/Development/PS4/stool/stubtool/bin/Debug
 set(STUB_TOOL_HEADER_DIR /media/data/Other/Development/PS4/stool/stubtool/bin/gen)
 
 include_directories(${STUB_TOOL_GEN_DIR} ${STUB_TOOL_HEADER_DIR})
-link_directories(${STUB_TOOL_GEN_DIR})
 
-link_libraries(libkernel_stub.a libc_stub.a libScePad_stub.a)
+# SLOP: stool now links each library's stubs into a real ET_DYN shared object
+# (<library>_stub.so, one per exported library, nested under its module's own output directory)
+# instead of archiving relocatable .o's into a static <module>_stub.a - so these are linked as
+# real dynamic dependencies by full path rather than via link_directories/link_libraries against
+# an archive name. This is what makes the standard linker emit real call/plt and GOT-indirect
+# object references on its own, instead of create-fself-cpp2 having to reverse it after the fact.
+link_libraries(
+    ${STUB_TOOL_GEN_DIR}/libkernel/libkernel_stub.so
+    ${STUB_TOOL_GEN_DIR}/libc/libc_stub.so
+    ${STUB_TOOL_GEN_DIR}/libScePad/libScePad_stub.so
+)
 
 set(CMAKE_C_STANDARD_LIBRARIES "")
 set(CMAKE_CXX_STANDARD_LIBRARIES "")
