@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <format>
 #include <algorithm>
+#include <cstring>
 #include <map>
 #include <random>
 #include <openssl/sha.h>
@@ -58,6 +59,26 @@ struct ResolvedImport {
     std::string Library;
     std::string Nid;
 };
+
+// SLOP: A standard on-disk Elf64_Sym entry (PLAN.md Phase 7 - DT_SCE_SYMTAB is a completely
+// standard Elf64_Sym array, no custom layout). Defined by hand rather than reused from elsewhere:
+// checked both options first - <elf.h> isn't portable to every platform this project's paths
+// suggest it may need to build on (e.g. Windows), and while LIEF does define an equivalent struct,
+// it lives in its private/unstable src/ELF/structures.inc, not the public include/LIEF/ API, so
+// depending on it would mean relying on a third-party library's internal implementation detail
+// with no stability guarantee. Matches this codebase's existing convention of hand-defining raw
+// on-disk structs in SceHeaders.h instead. Packed defensively (this struct's field widths don't
+// actually need it - 4+1+1+2+8+8 already sums to a naturally 8-aligned 24 bytes - but
+// SceLibAttribute's silent padding bug earlier is reason enough to not assume).
+struct __attribute__((packed)) Elf64Sym {
+    uint32_t st_name;
+    uint8_t st_info;
+    uint8_t st_other;
+    uint16_t st_shndx;
+    uint64_t st_value;
+    uint64_t st_size;
+};
+static_assert(sizeof(Elf64Sym) == 0x18, "Elf64Sym must be exactly 0x18 bytes (DT_SCE_SYMENT)");
 
 bool LoadOverrides(const std::filesystem::path& p_Path, std::map<std::string, ImportOverride>& p_Overrides);
 
@@ -614,6 +635,12 @@ int main(int p_ArgCount, char* p_Args[])
     // Hold NID data <nid>#<library id>#<module id>
     std::vector<uint8_t> s_ImportIdData;
 
+    // SLOP: Tracks each entry's offset within s_ImportIdData (rebased to absolute once appended
+    // below) and the actual string written - Section 6's DT_SCE_SYMTAB/DT_SCE_HASH need both
+    // (st_name offset, and the name itself for hashing) per entry, in this same order.
+    std::vector<uint64_t> s_ImportIdOffsets;
+    std::vector<std::string> s_ImportIdStrings;
+
     for (const auto& s_Resolved : s_OrderedResolvedImports) {
         const auto s_ModuleIndexIt = std::ranges::find(s_ModuleOrder, s_Resolved.Module);
         const auto s_ModuleIndex = static_cast<std::size_t>(s_ModuleIndexIt - s_ModuleOrder.begin());
@@ -627,13 +654,19 @@ int main(int p_ArgCount, char* p_Args[])
 
         auto s_FinalOutput = std::format("{}#{}#{}", s_Resolved.Nid, s_LibraryIndexEncoded, s_ModuleIndexEncoded);
 
+        s_ImportIdOffsets.push_back(s_ImportIdData.size());
+        s_ImportIdStrings.push_back(s_FinalOutput);
+
         // Add to our import id table, with null terminator
         Utils::WriteToBuffer(s_ImportIdData, s_FinalOutput.data(), s_FinalOutput.size());
         s_ImportIdData.push_back(0);
     }
 
     // Write our nid table
+    const auto s_ImportIdDataBase = s_SceSpecialData.size();
     Utils::WriteToBuffer(s_SceSpecialData, s_ImportIdData.data(), s_ImportIdData.size());
+    for (auto& s_Offset : s_ImportIdOffsets)
+        s_Offset += s_ImportIdDataBase;
 
 #if defined(CDEBUG)
     std::ofstream("dynlibdata_step1.bin", std::ios::binary).write(reinterpret_cast<const char*>(s_SceSpecialData.data()), static_cast<std::streamsize>(s_SceSpecialData.size()));
@@ -740,84 +773,140 @@ int main(int p_ArgCount, char* p_Args[])
      *  DT_SCE_MODULE_ATTR = 0x0
      */
 
-    // Get the sections count
-    const auto s_InputElfSectionsCount = s_InputElf.sections().size();
-
-    // TODO: Handle symbol table after the NIDs
-
+    // SLOP: DT_SCE_SYMTAB - a standard Elf64_Sym array (PLAN.md Phase 7 - confirmed standard
+    // format against the reference OELF, no custom layout). Entry 0 is the all-zero STN_UNDEF
+    // placeholder, entry 1 is a STB_LOCAL/STT_SECTION placeholder, then one entry per resolved
+    // import in the same order as the NID table (s_OrderedResolvedImports / s_ImportIdOffsets).
     std::vector<uint8_t> s_SymbolData;
 
-    // TODO: Add the no type entry
-    /*ELFIO::Elf64_Sym s_NoTypeSym = {
-        .st_name = 0,
-        .st_info = ELFIO::STB_LOCAL | ELFIO::STT_NOTYPE,
-        .st_other = 0,
-        .st_shndx = 0,
-        .st_value = 0,
-        .st_size = 0,
+    // SLOP: LIEF::ELF::Symbol::BINDING/TYPE are public, documented to match the standard
+    // STB_xxx/STT_xxx ELF spec values (Symbol.hpp) - reused here instead of hand-rolled numeric
+    // constants. (The raw Elf64_Sym byte layout itself has no public LIEF equivalent to reuse -
+    // LIEF does define one, but only in its private/unstable src/ELF/structures.inc, not its
+    // public API, so Elf64Sym above stays hand-defined.)
+    constexpr auto ElfStInfo = [](LIEF::ELF::Symbol::BINDING p_Bind, LIEF::ELF::Symbol::TYPE p_Type) -> uint8_t {
+        return static_cast<uint8_t>((static_cast<uint8_t>(p_Bind) << 4) | static_cast<uint8_t>(p_Type));
     };
 
-    WriteToBuffer(s_SymbolData, &s_NoTypeSym, sizeof(s_NoTypeSym));
+    const Elf64Sym s_NoTypeSym = {};
+    Utils::WriteToBuffer(s_SymbolData, &s_NoTypeSym, sizeof(s_NoTypeSym));
 
-    // Add section entry
-    ELFIO::Elf64_Sym s_SectionEntrySym = {
-        .st_name = 0,
-        .st_info = ELFIO::STT_SECTION,
-        .st_other = 0,
-        .st_shndx = 0,
-        .st_value = 0,
-        .st_size = 0,
-    };
-    WriteToBuffer(s_SymbolData, &s_SectionEntrySym, sizeof(s_SectionEntrySym));*/
+    const Elf64Sym s_SectionEntrySym = { .st_name = 0, .st_info = ElfStInfo(LIEF::ELF::Symbol::BINDING::LOCAL, LIEF::ELF::Symbol::TYPE::SECTION), .st_other = 0, .st_shndx = 0, .st_value = 0, .st_size = 0 };
+    Utils::WriteToBuffer(s_SymbolData, &s_SectionEntrySym, sizeof(s_SectionEntrySym));
 
-    // Add external symbol entries
-    /*for (auto s_InputSectionIndex = 0; s_InputSectionIndex < s_InputElfSectionsCount; s_InputSectionIndex++) {
-        ELFIO::section* s_InputSection = s_InputElf.sections[s_InputSectionIndex];
+    for (std::size_t s_Index = 0; s_Index < s_OrderedResolvedImports.size(); ++s_Index) {
+        const auto& s_Resolved = s_OrderedResolvedImports[s_Index];
 
-        // Filter out anything that is not SHT_DYNAMIC with the name .dynamic
-        if (s_InputSection->get_type() != ELFIO::SHT_DYNAMIC ||
-            s_InputSection->get_name() != ".dynamic")
-            continue;
-
-        // Use ELFIO's accessor
-        ELFIO::dynamic_section_accessor s_Dynamic(s_InputElf, s_InputSection);
-
-        const auto s_SymbolCount = s_Dynamic.get_entries_num();
-        for (auto s_SymbolIndex = 0; s_SymbolIndex < s_SymbolCount; s_SymbolIndex++) {
-            ELFIO::Elf_Xword s_Tag = 0;
-            ELFIO::Elf_Xword s_Value = 0;
-            std::string s_String;
-
-            if (!s_Dynamic.get_entry(s_SymbolIndex, s_Tag, s_Value, s_String))
-                continue;
-        }
-    }*/
+        const Elf64Sym s_ImportSym = {
+            .st_name = static_cast<uint32_t>(s_ImportIdOffsets[s_Index] - s_ModuleListStartOffset),
+            .st_info = ElfStInfo(LIEF::ELF::Symbol::BINDING::GLOBAL, s_Resolved.IsFunction ? LIEF::ELF::Symbol::TYPE::FUNC : LIEF::ELF::Symbol::TYPE::OBJECT),
+            .st_other = 0,
+            .st_shndx = 0,
+            .st_value = 0,
+            .st_size = 0,
+        };
+        Utils::WriteToBuffer(s_SymbolData, &s_ImportSym, sizeof(s_ImportSym));
+    }
 
 #if defined(CDEBUG)
     std::ofstream("symboldata.bin", std::ios::binary).write(reinterpret_cast<const char*>(s_SymbolData.data()), static_cast<std::streamsize>(s_SymbolData.size()));
 #endif
 
-
-
-    // Add the Dynamic Symbols
+    Utils::Align(s_SceSpecialData, 8);
+    const auto s_SymTabOffset = s_SceSpecialData.size();
     Utils::WriteToBuffer(s_SceSpecialData, s_SymbolData.data(), s_SymbolData.size());
+    const auto s_SymTabSize = s_SymbolData.size();
+
+    // SLOP: DT_SCE_HASH - a standard SysV [nbucket, nchain, bucket[], chain[]] hash table over
+    // the symtab above. UNCONFIRMED against real Sony output: the structural layout and the fact
+    // that empty-named placeholder entries participate in hashing were confirmed against the
+    // reference OELF, but the exact hash function/nbucket-selection formula could not be
+    // reproduced despite brute-forcing several hash functions (classic SysV elf_hash, GNU
+    // djb2-style, plain djb2, FNV-1a), input strings (full "nid#lib#mod" vs bare NID), and
+    // insertion orders against that file's actual bucket/chain arrays - none matched. What
+    // follows is the standard, spec-correct SysV elf_hash algorithm and a best-effort nbucket
+    // heuristic (nbucket = max(1, symbolCount / 4), which is the only formula that reproduced the
+    // one known data point: 42 symbols -> 10 buckets). Revisit if a second, differently-sized
+    // reference sample or real documentation becomes available.
+    const auto s_ElfHash = [](std::string_view p_Name) -> uint32_t {
+        uint32_t s_Hash = 0;
+        for (const auto s_Char : p_Name) {
+            s_Hash = (s_Hash << 4) + static_cast<uint8_t>(s_Char);
+            const uint32_t s_High = s_Hash & 0xf0000000;
+            if (s_High != 0)
+                s_Hash ^= s_High >> 24;
+            s_Hash &= ~s_High;
+        }
+        return s_Hash;
+    };
+
+    const auto s_SymbolCount = s_SymbolData.size() / sizeof(Elf64Sym);
+    const uint32_t s_NBucket = static_cast<uint32_t>(std::max<std::size_t>(1, s_SymbolCount / 4));
+    const uint32_t s_NChain = static_cast<uint32_t>(s_SymbolCount);
+
+    std::vector<uint32_t> s_HashBuckets(s_NBucket, 0);
+    std::vector<uint32_t> s_HashChain(s_NChain, 0);
+
+    // Symbol names, in symtab order: entries 0 and 1 have no name (STRTAB offset 0, the empty
+    // string); entries 2+ are the NID strings, reusing s_ImportIdStrings from the NID table above.
+    for (uint32_t s_SymIndex = 0; s_SymIndex < s_NChain; ++s_SymIndex) {
+        const std::string s_Name = s_SymIndex >= 2 ? s_ImportIdStrings[s_SymIndex - 2] : std::string();
+
+        const auto s_Bucket = s_ElfHash(s_Name) % s_NBucket;
+        s_HashChain[s_SymIndex] = s_HashBuckets[s_Bucket];
+        s_HashBuckets[s_Bucket] = s_SymIndex;
+    }
+
+    std::vector<uint8_t> s_HashData;
+    Utils::WriteToBuffer(s_HashData, &s_NBucket, sizeof(s_NBucket));
+    Utils::WriteToBuffer(s_HashData, &s_NChain, sizeof(s_NChain));
+    Utils::WriteToBuffer(s_HashData, s_HashBuckets.data(), s_HashBuckets.size() * sizeof(uint32_t));
+    Utils::WriteToBuffer(s_HashData, s_HashChain.data(), s_HashChain.size() * sizeof(uint32_t));
+
+#if defined(CDEBUG)
+    std::ofstream("hashdata.bin", std::ios::binary).write(reinterpret_cast<const char*>(s_HashData.data()), static_cast<std::streamsize>(s_HashData.size()));
+#endif
+
+    Utils::Align(s_SceSpecialData, 8);
+    const auto s_HashOffset = s_SceSpecialData.size();
+    Utils::WriteToBuffer(s_SceSpecialData, s_HashData.data(), s_HashData.size());
+    const auto s_HashSize = s_HashData.size();
 
     // Handle the DT_SCE_* entries
     LIEF::ELF::DynamicEntry s_SceStrTabEntry(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_STRTAB), s_ModuleListStartOffset);
-    LIEF::ELF::DynamicEntry s_SceSymTabEntry(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_SYMTAB), 0); // TODO: Implement
-    LIEF::ELF::DynamicEntry s_SceHashSzEntry(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_HASHSZ), 0); // TODO: Implement
-    LIEF::ELF::DynamicEntry s_SceSymTabSzEntry(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_SYMTABSZ), 0); // TODO: Implement
-    LIEF::ELF::DynamicEntry s_ScePltGotEntry(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_PLTGOT), 0);
+    // DT_SCE_STRSZ: size of the dynstr region, i.e. everything from the leading empty string
+    // through the end of the NID table (before the SYMTAB/HASH regions and their own alignment).
+    LIEF::ELF::DynamicEntry s_SceStrSzEntry(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_STRSZ), s_SymTabOffset - s_ModuleListStartOffset);
+    LIEF::ELF::DynamicEntry s_SceSymTabEntry(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_SYMTAB), s_SymTabOffset);
+    LIEF::ELF::DynamicEntry s_SceHashEntry(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_HASH), s_HashOffset); // SLOP: see DT_SCE_HASH construction above - unconfirmed hash algorithm
+    LIEF::ELF::DynamicEntry s_SceHashSzEntry(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_HASHSZ), s_HashSize);
+    LIEF::ELF::DynamicEntry s_SceSymTabSzEntry(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_SYMTABSZ), s_SymTabSize);
+    LIEF::ELF::DynamicEntry s_ScePltGotEntry(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_PLTGOT), 0); // TODO: Implement (Section 8/Phase 8)
 
-    LIEF::ELF::DynamicEntry s_SceJmpRelEntry(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_JMPREL), 0);
-    LIEF::ELF::DynamicEntry s_ScePltRelSzEntry(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_PLTRELSZ), 0);
-    LIEF::ELF::DynamicEntry s_ScePltRelEntry(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_PLTREL), 0);
+    LIEF::ELF::DynamicEntry s_SceJmpRelEntry(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_JMPREL), 0); // TODO: Implement (Section 8/Phase 8)
+    LIEF::ELF::DynamicEntry s_ScePltRelSzEntry(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_PLTRELSZ), 0); // TODO: Implement (Section 8/Phase 8)
+    LIEF::ELF::DynamicEntry s_ScePltRelEntry(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_PLTREL), 0); // TODO: Implement (Section 8/Phase 8) - confirmed constant 0x7, deferred to keep with the rest of the PLT/RELA work
 
-    LIEF::ELF::DynamicEntry s_SceRelaEntry(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_RELA), 0);
-    LIEF::ELF::DynamicEntry s_SceRelaSzEntry(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_RELASZ), 0);
+    LIEF::ELF::DynamicEntry s_SceRelaEntry(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_RELA), 0); // TODO: Implement (Section 8/Phase 8)
+    LIEF::ELF::DynamicEntry s_SceRelaSzEntry(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_RELASZ), 0); // TODO: Implement (Section 8/Phase 8)
 
-    LIEF::ELF::DynamicEntry s_SceRelaEntEntry(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_RELAENT), 0);
-    LIEF::ELF::DynamicEntry s_SceSymEntEntry(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_SYMENT), 0);
+    LIEF::ELF::DynamicEntry s_SceRelaEntEntry(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_RELAENT), 0); // TODO: Implement (Section 8/Phase 8) - confirmed constant 0x18, deferred to keep with the rest of the PLT/RELA work
+    LIEF::ELF::DynamicEntry s_SceSymEntEntry(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_SYMENT), sizeof(Elf64Sym));
+
+    if (g_Verbose) {
+        std::cout << std::format("{}info: DT_SCE_STRTAB=0x{:x} DT_SCE_STRSZ=0x{:x}{}", KINFO, s_SceStrTabEntry.value(), s_SceStrSzEntry.value(), KNRM) << std::endl;
+        std::cout << std::format("{}info: DT_SCE_SYMTAB=0x{:x} DT_SCE_SYMTABSZ=0x{:x} DT_SCE_SYMENT=0x{:x}{}",
+            KINFO, s_SceSymTabEntry.value(), s_SceSymTabSzEntry.value(), s_SceSymEntEntry.value(), KNRM) << std::endl;
+        std::cout << std::format("{}info: DT_SCE_HASH=0x{:x} DT_SCE_HASHSZ=0x{:x} (nbucket={} nchain={}, UNCONFIRMED hash algorithm){}",
+            KINFO, s_SceHashEntry.value(), s_SceHashSzEntry.value(), s_NBucket, s_NChain, KNRM) << std::endl;
+
+        for (std::size_t s_Index = 0; s_Index < s_OrderedResolvedImports.size(); ++s_Index) {
+            Elf64Sym s_Sym{};
+            std::memcpy(&s_Sym, s_SymbolData.data() + (s_Index + 2) * sizeof(Elf64Sym), sizeof(Elf64Sym));
+            std::cout << std::format("{}info: symtab[{}] ({}) st_name=0x{:x} st_info=0x{:x}{}",
+                KINFO, s_Index + 2, s_OrderedResolvedImports[s_Index].SymbolName, s_Sym.st_name, s_Sym.st_info, KNRM) << std::endl;
+        }
+    }
 
     // SLOP: DT_SCE_MODULE_INFO describes the module being built itself ("self"), not any needed
     // module - self is always id 0 (PLAN.md ground-truth point 8).
