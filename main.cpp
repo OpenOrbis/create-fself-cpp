@@ -3,7 +3,6 @@
 #include <format>
 #include <map>
 #include <random>
-#include <regex>
 #include <openssl/sha.h>
 #include <argh/argh.h>
 #include <LIEF/LIEF.hpp> // #include <LIEF/LIEF.hpp> // https://lief.re/doc/latest/formats/elf/index.html
@@ -143,34 +142,6 @@ bool ParseConfig(const argh::parser &p_ArgParser, Config& p_Config) {
     return true;
 }
 
-/**
- * Check if the specified section is an OpenOrbis stub section
- *
- * @param p_Section The LIEF ELF section to be checked
- * @return True if OpenOrbis stub section, False otherwise
- */
-static bool IsStubSection(const LIEF::ELF::Section* p_Section) {
-    static std::regex s_StubRegex(R"(^\.openorbis\.(f|v)stubs\.)");
-
-    if (p_Section == nullptr)
-        return false;
-
-    return std::regex_search(p_Section->name(), s_StubRegex);
-}
-
-/**
- * Checks if the specified symbol lives in an OpenOrbis section
- *
- * @param p_Symbol LIEF ELF Symbol to be checked
- * @return True if OpenOrbis stub symbol, false otherwise
- */
-static bool IsStubSymbol(const LIEF::ELF::Symbol& p_Symbol) {
-    if (!p_Symbol.section())
-        return false;
-
-    return IsStubSection(p_Symbol.section());
-}
-
 void PrintHelp() {
     std::cout << "create_fself_cpp by OpenOrbis" << std::endl;
     std::cout << "Developed By: kiwidog (https://github.com/kiwidoggie)" << std::endl;
@@ -285,7 +256,7 @@ int main(int p_ArgCount, char* p_Args[])
     // Maybe we should do this completely different
     for (const LIEF::ELF::Symbol& s_InputElfSymbol : s_InputElf.symbols()) {
         // Check to see if the required symbol is a stub symbol
-        if (!IsStubSymbol(s_InputElfSymbol))
+        if (!ElfInfo::IsStubSymbol(s_InputElfSymbol))
             continue;
 
         std::cout << std::format("{} Symbol: ({}) ({}) Local: {} Sh: {} Function: {} Variable: {}.{}",

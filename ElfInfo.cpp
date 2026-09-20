@@ -4,6 +4,8 @@
 
 #include "ElfInfo.h"
 
+#include <regex>
+
 std::string ElfInfo::GetLibraryName() const {
     return GetStubByName(c_FStubsPrefix);
 }
@@ -54,45 +56,94 @@ std::vector<std::string> ElfInfo::GetImportedFunctions() const {
 }
 
 std::vector<std::string> ElfInfo::GetExportedFunctions() const {
+    // SLOP: Stub .so files (produced by stool) have no .dynsym and their stub symbols are zero-size
+    // labels with no real code, so LIEF's .functions()/exported_functions() heuristics (which
+    // rely on disassembly/CFG recovery and dynamic-linking metadata) don't apply here - every
+    // qualifying symtab symbol living in an .openorbis.fstubs.* section is an export by definition.
     std::vector<std::string> s_FunctionNames;
 
-    for (const LIEF::Function& s_Function : GetElfFile().functions()) {
-        if (s_Function.flags() != LIEF::Function::FLAGS::EXPORTED)
+    for (const LIEF::ELF::Symbol& s_Symbol : GetElfFile().symtab_symbols()) {
+        if (s_Symbol.binding() != LIEF::ELF::Symbol::BINDING::GLOBAL)
             continue;
 
-        s_FunctionNames.push_back(s_Function.name());
+        if (s_Symbol.type() != LIEF::ELF::Symbol::TYPE::FUNC)
+            continue;
+
+        if (!IsStubSymbol(s_Symbol))
+            continue;
+
+        s_FunctionNames.push_back(s_Symbol.name());
     }
 
     return s_FunctionNames;
 }
 
 std::vector<std::string> ElfInfo::GetExportedObjects() const {
-    // ELF Files have 2 separate symbol tables and STT_OBJECT symbols can be in one, another, or both
+    // See GetExportedFunctions() - same reasoning, symtab-only, no dynamic_symbols() involved.
     std::vector<std::string> s_ObjectNames;
 
-    // Iterate through dynamic symbols and look for objects
-    for (const LIEF::ELF::Symbol& s_Symbol : GetElfFile().dynamic_symbols()) {
-        if (s_Symbol.type() == LIEF::ELF::Symbol::TYPE::OBJECT) {
-            // We only care about imported symbols
-            if (!s_Symbol.is_exported())
-                continue;
-
-            s_ObjectNames.push_back(s_Symbol.name());
-        }
-    }
-
-    // Iterate through static symbols and look for objects
     for (const LIEF::ELF::Symbol& s_Symbol : GetElfFile().symtab_symbols()) {
-        if (s_Symbol.type() == LIEF::ELF::Symbol::TYPE::OBJECT) {
-            // We only care about imported symbols
-            if (!s_Symbol.is_exported())
-                continue;
+        if (s_Symbol.binding() != LIEF::ELF::Symbol::BINDING::GLOBAL)
+            continue;
 
-            s_ObjectNames.push_back(s_Symbol.name());
-        }
+        if (s_Symbol.type() != LIEF::ELF::Symbol::TYPE::OBJECT)
+            continue;
+
+        if (!IsStubSymbol(s_Symbol))
+            continue;
+
+        s_ObjectNames.push_back(s_Symbol.name());
     }
 
     return s_ObjectNames;
+}
+
+std::optional<std::string> ElfInfo::GetNidForSymbol(const std::string& p_Name) const {
+    if (const auto s_CacheIt = m_NidCache.find(p_Name); s_CacheIt != m_NidCache.end())
+        return s_CacheIt->second;
+
+    for (const LIEF::ELF::Symbol& s_Symbol : GetElfFile().symtab_symbols()) {
+        if (s_Symbol.name() != p_Name)
+            continue;
+
+        if (!IsStubSymbol(s_Symbol))
+            continue;
+
+        // The NID is stored as a raw null-terminated string in the stub section's content,
+        // starting at the symbol's value - it is not computed.
+        const auto s_Content = s_Symbol.section()->content();
+        const auto s_Offset = s_Symbol.value();
+
+        if (s_Offset >= s_Content.size())
+            break;
+
+        auto s_End = s_Offset;
+        while (s_End < s_Content.size() && s_Content[s_End] != 0)
+            ++s_End;
+
+        auto s_Nid = std::string(reinterpret_cast<const char*>(s_Content.data() + s_Offset), s_End - s_Offset);
+        m_NidCache[p_Name] = s_Nid;
+        return s_Nid;
+    }
+
+    m_NidCache[p_Name] = std::nullopt;
+    return std::nullopt;
+}
+
+bool ElfInfo::IsStubSection(const LIEF::ELF::Section* p_Section) {
+    static std::regex s_StubRegex(R"(^\.openorbis\.(f|v)stubs\.)");
+
+    if (p_Section == nullptr)
+        return false;
+
+    return std::regex_search(p_Section->name(), s_StubRegex);
+}
+
+bool ElfInfo::IsStubSymbol(const LIEF::ELF::Symbol& p_Symbol) {
+    if (!p_Symbol.section())
+        return false;
+
+    return IsStubSection(p_Symbol.section());
 }
 
 std::vector<std::string> ElfInfo::GetImportedObjects() const {

@@ -1,8 +1,9 @@
 project(stub_sample)
 
 set(STUB_TOOL_GEN_DIR /media/data/Other/Development/PS4/stool/stubtool/bin/Debug/net10.0/orbis455)
+set(STUB_TOOL_HEADER_DIR /media/data/Other/Development/PS4/stool/stubtool/bin/gen)
 
-include_directories(${STUB_TOOL_GEN_DIR})
+include_directories(${STUB_TOOL_GEN_DIR} ${STUB_TOOL_HEADER_DIR})
 link_directories(${STUB_TOOL_GEN_DIR})
 
 link_libraries(libkernel_stub.a libc_stub.a libScePad_stub.a)

@@ -10,19 +10,16 @@ OrbisKernelMemoryPoolBlockStats, OrbisKernelUuid, OrbisVirtualQueryInfo;
 
 #include <stdint.h>
 #include <libkernel.h>
-#include <libScePad.h>
+#include <libscepad.h>
 
 int main(int argc, char** argv) {
-    int32_t fd = 0;
-    char buf[128] = { 0 };
-
     sceKernelUtimes();
 
     sceKernelOpen();
 
-    sceKernelRead(fd, buf, sizeof(buf));
+    sceKernelRead();
 
-    sceKernelWrite(fd, buf, sizeof(buf));
+    sceKernelWrite();
 
     sceKernelClose();
 
