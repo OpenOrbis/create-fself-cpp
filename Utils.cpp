@@ -9,21 +9,22 @@
 
 #include "SceHeaders.h"
 #include "LIEF/ELF/Binary.hpp"
-#include "LIEF/ELF/Segment.hpp"
 
 bool Utils::GetSceElfType(const LIEF::ELF::Binary &p_Elf, uint16_t& p_DeterminedType) {
     const auto s_FileType = p_Elf.header().file_type();
-    const bool s_HasInterp = p_Elf.has(LIEF::ELF::Segment::TYPE::INTERP);
 
+    // SLOP: ASLR vs. non-ASLR is determined by the input's file_type (DYN = base-relative,
+    // loaded via ASLR; EXEC = fixed base address), not by INTERP presence -- all three real
+    // reference OELFs (PS4_Project1.elf, example_oelf2.elf, example_oelf3.elf) have an INTERP
+    // segment regardless of SCE type, but their LOAD segment base vaddr (0x0 vs. a fixed
+    // non-zero address) tracks DYN/EXEC and, in turn, ET_SCE_EXEC_ASLR/ET_SCE_EXEC exactly.
     if (s_FileType == LIEF::ELF::Header::FILE_TYPE::DYN) {
-        p_DeterminedType = s_HasInterp ? ET_SCE_EXEC_ASLR : ET_SCE_EXEC;
-        // hasinterp ? pie_aslr : sharedlibrary
+        p_DeterminedType = ET_SCE_EXEC_ASLR;
         return true;
     }
 
     if (s_FileType == LIEF::ELF::Header::FILE_TYPE::EXEC) {
-        p_DeterminedType = s_HasInterp ? ET_SCE_EXEC_ASLR : ET_SCE_EXEC;
-        // hasinterp ? dynexec : staticexec;
+        p_DeterminedType = ET_SCE_EXEC;
         return true;
     }
 

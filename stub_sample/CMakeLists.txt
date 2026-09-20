@@ -11,6 +11,6 @@ link_libraries(libkernel_stub.a libc_stub.a libScePad_stub.a)
 set(CMAKE_C_STANDARD_LIBRARIES "")
 set(CMAKE_CXX_STANDARD_LIBRARIES "")
 
-add_executable(stub_sample main.cpp)
+add_executable(stub_sample main.cpp object_test.c)
 
 target_link_options(stub_sample PRIVATE -nodefaultlibs -nostdlib)

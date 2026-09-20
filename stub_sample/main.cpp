@@ -12,7 +12,11 @@ OrbisKernelMemoryPoolBlockStats, OrbisKernelUuid, OrbisVirtualQueryInfo;
 #include <libkernel.h>
 #include <libscepad.h>
 
+extern "C" long GetStackChkGuardValue(void);
+
 int main(int argc, char** argv) {
+    GetStackChkGuardValue();
+
     sceKernelUtimes();
 
     sceKernelOpen();
