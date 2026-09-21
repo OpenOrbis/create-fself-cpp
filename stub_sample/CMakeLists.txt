@@ -23,3 +23,8 @@ set(CMAKE_CXX_STANDARD_LIBRARIES "")
 add_executable(stub_sample main.cpp object_test.c)
 
 target_link_options(stub_sample PRIVATE -nodefaultlibs -nostdlib)
+
+# SLOP: exports one function/object for PRX export-support testing (IMPLEMENT_PRX.md work item D).
+add_library(stub_sample_prx SHARED prx_export_test.c)
+target_link_libraries(stub_sample_prx ${STUB_TOOL_GEN_DIR}/libkernel/libkernel_stub.so)
+target_link_options(stub_sample_prx PRIVATE -nodefaultlibs -nostdlib)

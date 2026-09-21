@@ -60,6 +60,16 @@ struct ResolvedImport {
     std::string Nid;
 };
 
+// SLOP: a PRX's own exported symbol (IMPLEMENT_PRX.md work item D) - real shndx/value/size, unlike
+// imports' all-zero placeholders.
+struct ExportedSymbol {
+    std::string Name;
+    bool IsFunction;
+    uint16_t Shndx;
+    uint64_t Value;
+    uint64_t Size;
+};
+
 // SLOP: A standard on-disk Elf64_Sym entry (PLAN.md Phase 7 - DT_SCE_SYMTAB is a completely
 // standard Elf64_Sym array, no custom layout). Defined by hand rather than reused from elsewhere:
 // checked both options first - <elf.h> isn't portable to every platform this project's paths
@@ -383,6 +393,34 @@ int main(int p_ArgCount, char* p_Args[])
             std::cout << std::format("\t{} ({}){}", s_Import.Name, s_Import.IsFunction ? "function" : "object", KNRM) << std::endl;
     }
 
+    // SLOP: PRX exports - defined (not undefined) GLOBAL FUNC/OBJECT symbols. Inverse of the
+    // import scan above.
+    std::vector<ExportedSymbol> s_ExportedSymbols;
+    if (s_Config.Type == Config::ExecutableType::Prx) {
+        for (const LIEF::ELF::Symbol& s_DynSymbol : s_InputElf.dynamic_symbols()) {
+            if (s_DynSymbol.is_imported())
+                continue;
+
+            if (s_DynSymbol.binding() != LIEF::ELF::Symbol::BINDING::GLOBAL)
+                continue;
+
+            const auto s_Type = s_DynSymbol.type();
+            if (s_Type != LIEF::ELF::Symbol::TYPE::FUNC && s_Type != LIEF::ELF::Symbol::TYPE::OBJECT)
+                continue;
+
+            s_ExportedSymbols.push_back({
+                s_DynSymbol.name(), s_Type == LIEF::ELF::Symbol::TYPE::FUNC,
+                static_cast<uint16_t>(s_DynSymbol.shndx()), s_DynSymbol.value(), s_DynSymbol.size()
+            });
+        }
+
+        if (g_Verbose) {
+            std::cout << std::format("{}info: found {} exported symbol(s).{}", KINFO, s_ExportedSymbols.size(), KNRM) << std::endl;
+            for (const auto& s_Export : s_ExportedSymbols)
+                std::cout << std::format("\t{} ({}){}", s_Export.Name, s_Export.IsFunction ? "function" : "object", KNRM) << std::endl;
+        }
+    }
+
     // SLOP: Load overrides (if any) before resolving imports, so ambiguous symbols can be
     // user-resolved instead of falling back to the deterministic-but-arbitrary first-found pick.
     std::map<std::string, ImportOverride> s_Overrides;
@@ -540,6 +578,10 @@ int main(int p_ArgCount, char* p_Args[])
         std::cout << KNRM << std::endl;
     }
 
+    // SLOP: the PRX's own exported library gets the next sequential library id after every import
+    // library - confirmed against example_Project2.prx (2 import libs id 0/1, export lib id 2).
+    const auto s_ExportLibraryIndex = s_LibraryOrder.size();
+
     // Hold the final data
     std::vector<uint8_t> s_SceSpecialData;
 
@@ -684,6 +726,19 @@ int main(int p_ArgCount, char* p_Args[])
         s_ImportIdData.push_back(0);
     }
 
+    // SLOP: export NID entries use module=EncodeIndex(0) ('A', the real self module id) instead
+    // of index+1 - confirmed against example_Project2.prx.
+    for (const auto& s_Export : s_ExportedSymbols) {
+        const auto s_Nid = Utils::EncodeName(s_Export.Name);
+        auto s_FinalOutput = std::format("{}#{}#{}", s_Nid, Utils::EncodeIndex(static_cast<uint32_t>(s_ExportLibraryIndex)), Utils::EncodeIndex(0));
+
+        s_ImportIdOffsets.push_back(s_ImportIdData.size());
+        s_ImportIdStrings.push_back(s_FinalOutput);
+
+        Utils::WriteToBuffer(s_ImportIdData, s_FinalOutput.data(), s_FinalOutput.size());
+        s_ImportIdData.push_back(0);
+    }
+
     // Write our nid table
     const auto s_ImportIdDataBase = s_SceSpecialData.size();
     Utils::WriteToBuffer(s_SceSpecialData, s_ImportIdData.data(), s_ImportIdData.size());
@@ -738,6 +793,27 @@ int main(int p_ArgCount, char* p_Args[])
             .Id = static_cast<uint16_t>(s_LibraryIndex)
         };
         s_SceImportEntries.emplace_back(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_IMPORT_LIB_ATTR), s_SceImportLibAttribute.Value);
+    }
+
+    // DT_SCE_EXPORT_LIB / DT_SCE_EXPORT_LIB_ATTR - the PRX's own exported library. NameOffset
+    // reuses the project name string (same offset as DT_SCE_MODULE_INFO's own name) rather than a
+    // new bare-name-table entry - confirmed identical in both real PRX samples. Attribute = 0x1,
+    // not IMPORT_LIB_ATTR's 0x9.
+    std::vector<LIEF::ELF::DynamicEntry> s_SceExportEntries;
+    if (!s_ExportedSymbols.empty()) {
+        const SceLibraryInfo s_ExportLibraryInfo = {
+            .NameOffset = static_cast<uint32_t>(s_ProjectNameStartOffset - s_ModuleListStartOffset),
+            .Version = 1,
+            .Id = static_cast<uint16_t>(s_ExportLibraryIndex)
+        };
+        s_SceExportEntries.emplace_back(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_EXPORT_LIB), s_ExportLibraryInfo.Value);
+
+        const SceLibAttribute s_ExportLibAttribute = {
+            .Attribute = 0x1,
+            .Alignment = 0,
+            .Id = static_cast<uint16_t>(s_ExportLibraryIndex)
+        };
+        s_SceExportEntries.emplace_back(static_cast<LIEF::ELF::DynamicEntry::TAG>(DT_SCE_EXPORT_LIB_ATTR), s_ExportLibAttribute.Value);
     }
 
     // DT_NEEDED (standard tag) - one per module, <name>.prx string. These replace whatever
@@ -843,6 +919,23 @@ int main(int p_ArgCount, char* p_Args[])
             .st_size = 0,
         };
         Utils::WriteToBuffer(s_SymbolData, &s_ImportSym, sizeof(s_ImportSym));
+    }
+
+    // SLOP: export symtab entries carry real shndx/value/size, unlike imports' placeholders -
+    // remembered so Section 8's layout-shift patch can fix up st_value too.
+    const auto s_ExportSymtabRelativeOffset = s_SymbolData.size();
+    for (std::size_t s_Index = 0; s_Index < s_ExportedSymbols.size(); ++s_Index) {
+        const auto& s_Export = s_ExportedSymbols[s_Index];
+
+        const Elf64Sym s_ExportSym = {
+            .st_name = static_cast<uint32_t>(s_ImportIdOffsets[s_OrderedResolvedImports.size() + s_Index] - s_ModuleListStartOffset),
+            .st_info = ElfStInfo(LIEF::ELF::Symbol::BINDING::GLOBAL, s_Export.IsFunction ? LIEF::ELF::Symbol::TYPE::FUNC : LIEF::ELF::Symbol::TYPE::OBJECT),
+            .st_other = 0,
+            .st_shndx = s_Export.Shndx,
+            .st_value = s_Export.Value,
+            .st_size = s_Export.Size,
+        };
+        Utils::WriteToBuffer(s_SymbolData, &s_ExportSym, sizeof(s_ExportSym));
     }
 
 #if defined(CDEBUG)
@@ -1416,6 +1509,8 @@ int main(int p_ArgCount, char* p_Args[])
         s_InputElf.add(s_Entry);
     for (const auto& s_Entry : s_SceImportEntries)
         s_InputElf.add(s_Entry);
+    for (const auto& s_Entry : s_SceExportEntries)
+        s_InputElf.add(s_Entry);
 
     s_InputElf.add(s_SceStrTabEntry);
     s_InputElf.add(s_SceStrSzEntry);
@@ -1487,9 +1582,41 @@ int main(int p_ArgCount, char* p_Args[])
     s_SceVersionSegment.alignment(0x10);
     s_InputElf.add(s_SceVersionSegment);
 
-    // SLOP: PT_SCE_PROC_PARAM/PT_SCE_MODULE_PARAM (.sce_process_param/.sce_module_param) are
-    // explicitly out of scope for this section (neither PLAN.md Phase 9 nor IMPLEMENT.md Section 8
-    // mention them) - not attached here, left for a future pass.
+    // We only want to add a sce_process_param, or sce_module param if it does not already exist
+    const bool s_IsPrx = s_Config.Type == Config::ExecutableType::Prx;
+    const auto s_ParamSectionName = s_IsPrx ? ".sce_module_param" : ".sce_process_param";
+    const auto s_ParamSegmentType = static_cast<LIEF::ELF::Segment::TYPE>(s_IsPrx ? PT_SCE_MODULE_PARAM : PT_SCE_PROC_PARAM);
+
+    std::vector<uint8_t> s_ParamData;
+    if (auto* s_ExistingParam = s_InputElf.get_section(s_ParamSectionName)) {
+        const auto s_Content = s_ExistingParam->content();
+        s_ParamData.assign(s_Content.begin(), s_Content.end());
+
+        if (g_Verbose)
+            std::cout << std::format("{}info: reusing existing {} ({} bytes).{}", KINFO, s_ParamSectionName, s_ParamData.size(), KNRM) << std::endl;
+    } else if (s_IsPrx) {
+        const SceModuleParam s_Default
+        { 
+            .Size = sizeof(SceModuleParam), 
+            .Magic = 0x4942524F, // "ORBI"
+            .SdkVersion = 0x0000000005508001 
+        };
+        Utils::WriteToBuffer(s_ParamData, &s_Default, sizeof(s_Default));
+    } else {
+        SceProcessParam s_Default = { 0 };
+        s_Default.Size = sizeof(SceProcessParam);
+        s_Default.Magic = 0x4942524F; // "ORBI"
+        s_Default.SdkVersion = 0x0000000005508001;
+        Utils::WriteToBuffer(s_ParamData, &s_Default, sizeof(s_Default));
+    }
+
+    LIEF::ELF::Segment s_SceParamSegment;
+    s_SceParamSegment.type(s_ParamSegmentType);
+    s_SceParamSegment.add(LIEF::ELF::Segment::FLAGS::R);
+    s_SceParamSegment.alignment(0x8);
+    s_SceParamSegment.content(s_ParamData);
+    s_InputElf.add(s_SceParamSegment);
+    
 
     // SLOP: real bug, found and fixed while verifying this section - everything above this point
     // (growing .dynamic to fit ~20 new entries, then adding 3 new PT_LOAD-adjacent segments,
@@ -1527,6 +1654,16 @@ int main(int p_ArgCount, char* p_Args[])
         };
         s_PatchRelaRange(s_JmpRelOffset, s_JmpRelSize);
         s_PatchRelaRange(s_RelaOffset, s_RelaSize);
+
+        // Export symtab entries carry real st_value addresses too - same shift applies.
+        const auto s_ExportSymtabAbsOffset = s_SymTabOffset + s_ExportSymtabRelativeOffset;
+        for (std::size_t s_Index = 0; s_Index < s_ExportedSymbols.size(); ++s_Index) {
+            Elf64Sym s_Entry{};
+            const auto s_EntryOffset = s_ExportSymtabAbsOffset + s_Index * sizeof(Elf64Sym);
+            std::memcpy(&s_Entry, s_SceSpecialData.data() + s_EntryOffset, sizeof(Elf64Sym));
+            s_Entry.st_value = static_cast<uint64_t>(static_cast<int64_t>(s_Entry.st_value) + s_VaShift);
+            std::memcpy(s_SceSpecialData.data() + s_EntryOffset, &s_Entry, sizeof(Elf64Sym));
+        }
 
         s_AttachedSpecialSegment->content(s_SceSpecialData);
     }
