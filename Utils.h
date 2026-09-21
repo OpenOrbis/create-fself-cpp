@@ -18,9 +18,7 @@ namespace LIEF::ELF {
 
 class Utils {
 public:
-    // SLOP: takes the requested output type (IMPLEMENT_PRX.md work item A) because the input
-    // ELF's own DYN/EXEC file_type can't distinguish "build this as an ASLR EBOOT" from "build
-    // this as a PRX" - a PRX's pre-SCE input is itself DYN-shaped too, same as an ASLR EBOOT's.
+    // SLOP: needs the requested type - input file_type alone can't tell PRX from an ASLR EBOOT.
     static bool GetSceElfType(const LIEF::ELF::Binary &p_Elf, Config::ExecutableType p_ExecutableType, uint16_t& p_DeterminedType);
     static std::string base64_encode(std::span<const uint8_t> in);
     static std::string EncodeName(const std::string_view& p_Name);

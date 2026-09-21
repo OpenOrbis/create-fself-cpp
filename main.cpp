@@ -1436,21 +1436,9 @@ int main(int p_ArgCount, char* p_Args[])
     s_InputElf.add(s_SceFileNameEntry);
     s_InputElf.add(s_SceFingerprintEntry);
 
-    // SLOP: DT_FLAGS/DF_TEXTREL (PLAN.md Phase 9 point 4) - restoring the old ELFIO-era dead
-    // code's intent with LIEF's own DynamicEntryFlags helper instead of manual tag/value pairs,
-    // but NOT gated to Config::ExecutableType::Prx the way that dead code assumed (never actually
-    // confirmed, just sketched). Section 9 validation against the real reference OELF
-    // (PS4_Project1.elf) disproved that assumption directly: it has DT_FLAGS/DF_TEXTREL set and is
-    // ET_SCE_EXEC_ASLR (`readelf -h`), not PRX - matching PLAN.md ground-truth point 17's same
-    // finding on two other real EBOOT-type samples. No PRX sample has ever been available to
-    // confirm the PRX side either way, so applying this unconditionally (every executable type)
-    // is the best-supported choice given 3-for-3 real evidence on the EBOOT side and zero evidence
-    // either way on PRX - revisit if a real PRX sample ever turns up without DF_TEXTREL set.
-    // stub_sample's own rebuilt `.dynamic` has no DT_FLAGS entry at all by default (confirmed via
-    // readelf -d before this rework), so this normally adds one fresh - but ORs into any
-    // pre-existing value instead of blindly overwriting it, in case a real project's own build
-    // already sets other DF_* bits.
-    {
+    // SLOP: DT_FLAGS/DF_TEXTREL is EBOOT-only - PRX has neither it nor DT_TEXTREL. ORs into any
+    // existing flags rather than overwriting.
+    if (s_Config.Type == Config::ExecutableType::Eboot) {
         uint64_t s_ExistingFlags = 0;
         for (const auto& s_Entry : s_InputElf.dynamic_entries()) {
             if (s_Entry.tag() == LIEF::ELF::DynamicEntry::TAG::FLAGS) {
@@ -1464,12 +1452,10 @@ int main(int p_ArgCount, char* p_Args[])
             s_ExistingFlags | static_cast<uint64_t>(LIEF::ELF::DynamicEntryFlags::FLAG::TEXTREL)));
 
         if (g_Verbose)
-            std::cout << std::format("{}info: DT_FLAGS set to 0x{:x} (DF_TEXTREL).{}",
+            std::cout << std::format("{}info: DT_FLAGS set to 0x{:x} (DF_TEXTREL) for EBOOT output.{}",
                 KINFO, s_ExistingFlags | static_cast<uint64_t>(LIEF::ELF::DynamicEntryFlags::FLAG::TEXTREL), KNRM) << std::endl;
 
-        // The reference OELF has both the modern DT_FLAGS/DF_TEXTREL bit above and the older,
-        // standalone DT_TEXTREL presence-marker tag (value conventionally ignored/0) side by side
-        // - add it too for structural fidelity, not just the newer-style flag.
+        // SLOP: also add the standalone DT_TEXTREL presence marker alongside DT_FLAGS.
         if (!s_InputElf.get(LIEF::ELF::DynamicEntry::TAG::TEXTREL))
             s_InputElf.add(LIEF::ELF::DynamicEntry(LIEF::ELF::DynamicEntry::TAG::TEXTREL, 0));
     }

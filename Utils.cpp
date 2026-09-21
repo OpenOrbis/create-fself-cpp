@@ -11,11 +11,8 @@
 #include "LIEF/ELF/Binary.hpp"
 
 bool Utils::GetSceElfType(const LIEF::ELF::Binary &p_Elf, const Config::ExecutableType p_ExecutableType, uint16_t& p_DeterminedType) {
-    // SLOP: IMPLEMENT_PRX.md work item A - a PRX's own pre-SCE input is ET_DYN-shaped too, exactly
-    // like an ASLR-enabled EBOOT's input (both real PRX samples confirmed DYN), so file_type()
-    // alone can never distinguish "ASLR EBOOT" from "PRX" - that can only come from the user's own
-    // -t prx/-t eboot choice. Short-circuit on it before falling back to the EBOOT-only logic
-    // below, confirmed against two real PRX samples (both ET_SCE_DYNAMIC, 0xFE18).
+    // SLOP: PRX input is DYN-shaped too, same as an ASLR EBOOT - can't tell them apart from the
+    // input alone, so PRX is decided by requested type, not file_type().
     if (p_ExecutableType == Config::ExecutableType::Prx) {
         p_DeterminedType = ET_SCE_DYNAMIC;
         return true;
@@ -23,11 +20,7 @@ bool Utils::GetSceElfType(const LIEF::ELF::Binary &p_Elf, const Config::Executab
 
     const auto s_FileType = p_Elf.header().file_type();
 
-    // SLOP: ASLR vs. non-ASLR is determined by the input's file_type (DYN = base-relative,
-    // loaded via ASLR; EXEC = fixed base address), not by INTERP presence -- all three real
-    // reference OELFs (PS4_Project1.elf, example_oelf2.elf, example_oelf3.elf) have an INTERP
-    // segment regardless of SCE type, but their LOAD segment base vaddr (0x0 vs. a fixed
-    // non-zero address) tracks DYN/EXEC and, in turn, ET_SCE_EXEC_ASLR/ET_SCE_EXEC exactly.
+    // SLOP: ASLR vs. non-ASLR tracks DYN/EXEC file_type, not INTERP presence.
     if (s_FileType == LIEF::ELF::Header::FILE_TYPE::DYN) {
         p_DeterminedType = ET_SCE_EXEC_ASLR;
         return true;
