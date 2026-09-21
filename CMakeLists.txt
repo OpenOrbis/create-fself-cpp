@@ -5,6 +5,8 @@ project(create_fself_cpp)
 include(ExternalProject)
 include(FetchContent)
 
+set(BUILD_SAMPLE OFF)
+
 set(CMAKE_CXX_STANDARD 26)
 
 include_directories(${PROJECT_SOURCE_DIR}/deps)
@@ -55,4 +57,6 @@ add_executable(create_fself_cpp
 
 target_link_libraries(create_fself_cpp OpenSSL::Crypto LIEF::LIEF nlohmann_json::nlohmann_json)
 
-add_subdirectory(stub_sample)
+if (BUILD_SAMPLE)
+        add_subdirectory(stub_sample)
+endif()
