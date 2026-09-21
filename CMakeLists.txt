@@ -17,7 +17,17 @@ add_compile_definitions($<$<CONFIG:Debug>:CDEBUG=1>)
 #set(OPENSSL_USE_STATIC_LIBS TRUE)
 find_package(OpenSSL REQUIRED)
 
+# Disable a bunch of crap we don't need from LIEF to speed up the build
 set(LIEF_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(LIEF_PE OFF CACHE BOOL "" FORCE)
+set(LIEF_COFF OFF CACHE BOOL "" FORCE)
+set(LIEF_MACHO OFF CACHE BOOL "" FORCE)
+set(LIEF_DEX OFF CACHE BOOL "" FORCE)
+set(LIEF_ART OFF CACHE BOOL "" FORCE)
+set(LIEF_OAT OFF CACHE BOOL "" FORCE)
+set(LIEF_VDEX OFF CACHE BOOL "" FORCE)
+set(LIEF_C_API OFF CACHE BOOL "" FORCE)
+
 FetchContent_Declare(
         LIEF
         GIT_REPOSITORY https://github.com/lief-project/LIEF.git
