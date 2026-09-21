@@ -1531,9 +1531,11 @@ int main(int p_ArgCount, char* p_Args[])
     s_InputElf.add(s_SceFileNameEntry);
     s_InputElf.add(s_SceFingerprintEntry);
 
-    // SLOP: DT_FLAGS/DF_TEXTREL is EBOOT-only - PRX has neither it nor DT_TEXTREL. ORs into any
-    // existing flags rather than overwriting.
-    if (s_Config.Type == Config::ExecutableType::Eboot) {
+    // SLOP: DT_FLAGS is always present (0 for PRX, DF_TEXTREL for EBOOT); standalone DT_TEXTREL
+    // is EBOOT-only. ORs into any existing flags rather than overwriting.
+    {
+        const bool s_IsEboot = s_Config.Type == Config::ExecutableType::Eboot;
+
         uint64_t s_ExistingFlags = 0;
         for (const auto& s_Entry : s_InputElf.dynamic_entries()) {
             if (s_Entry.tag() == LIEF::ELF::DynamicEntry::TAG::FLAGS) {
@@ -1542,18 +1544,22 @@ int main(int p_ArgCount, char* p_Args[])
             }
         }
 
+        const auto s_NewFlags = s_IsEboot ? s_ExistingFlags | static_cast<uint64_t>(LIEF::ELF::DynamicEntryFlags::FLAG::TEXTREL) : s_ExistingFlags;
+
         s_InputElf.remove(LIEF::ELF::DynamicEntry::TAG::FLAGS);
-        s_InputElf.add(LIEF::ELF::DynamicEntryFlags::create_dt_flag(
-            s_ExistingFlags | static_cast<uint64_t>(LIEF::ELF::DynamicEntryFlags::FLAG::TEXTREL)));
+        s_InputElf.add(LIEF::ELF::DynamicEntryFlags::create_dt_flag(s_NewFlags));
 
         if (g_Verbose)
-            std::cout << std::format("{}info: DT_FLAGS set to 0x{:x} (DF_TEXTREL) for EBOOT output.{}",
-                KINFO, s_ExistingFlags | static_cast<uint64_t>(LIEF::ELF::DynamicEntryFlags::FLAG::TEXTREL), KNRM) << std::endl;
+            std::cout << std::format("{}info: DT_FLAGS set to 0x{:x}.{}", KINFO, s_NewFlags, KNRM) << std::endl;
 
-        // SLOP: also add the standalone DT_TEXTREL presence marker alongside DT_FLAGS.
-        if (!s_InputElf.get(LIEF::ELF::DynamicEntry::TAG::TEXTREL))
+        if (s_IsEboot && !s_InputElf.get(LIEF::ELF::DynamicEntry::TAG::TEXTREL))
             s_InputElf.add(LIEF::ELF::DynamicEntry(LIEF::ELF::DynamicEntry::TAG::TEXTREL, 0));
     }
+
+    // SLOP: relabel GNU_RELRO as PT_SCE_RELRO (same address/size/content) - applies to both EBOOT
+    // and PRX. Type-only change, no layout shift.
+    if (auto* s_Relro = s_InputElf.get(LIEF::ELF::Segment::TYPE::GNU_RELRO))
+        s_Relro->type(static_cast<LIEF::ELF::Segment::TYPE>(PT_SCE_RELRO));
 
     // Attach PT_SCE_DYNLIBDATA with Sections 4-7's finished buffer as its content - every
     // DT_SCE_* offset above is relative to this segment's own start (zero-based), computed as
