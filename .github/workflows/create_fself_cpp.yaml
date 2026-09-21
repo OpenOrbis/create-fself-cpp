@@ -35,19 +35,10 @@ jobs:
       - name: Check cmake version
         run: cmake --version
 
-      - name: Cache LLVM and Clang (${{ env.llvm_ver }})
-        id: cache-llvm
-        uses: actions/cache@v5
+      - name: Set up latest Clang
+        uses: egor-tensin/setup-clang@v2
         with:
-          path: ${{ env.llvm_path }}
-          key: llvm-${{ env.llvm_ver }}
-
-      - name: Install LLVM and Clang (${{ env.llvm_ver }})
-        uses: KyleMayes/install-llvm-action@master
-        with:
-          version: ${{ env.llvm_ver }}
-          directory: ${{ env.llvm_path }}
-          cached: ${{ steps.cache-llvm.outputs.cache-hit }}
+          version: latest
 
       - name: Create working directory
         working-directory: .
@@ -64,6 +55,6 @@ jobs:
       - name: Upload toolchain
         uses: actions/upload-artifact@v6
         with:
-          name: create_fself_cpp-llvm-${{ env.llvm_ver }}
+          name: create_fself_cpp-llvm
           path: build/create_fself_cpp
           if-no-files-found: error
