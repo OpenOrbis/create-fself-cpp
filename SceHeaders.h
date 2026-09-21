@@ -120,8 +120,14 @@ typedef enum _SceProgramType : uint8_t {
 
     // .sprx, .sdll, .sexe
     PLUGIN = 0x9,
+
+    // x64 FreeBSD kernel
     KERNEL = 0xC,
+
+    // SMU Module (PS4's security processor)
     SECURE_MODULE = 0xE,
+
+    // SMU Kernel (PS4's security processor)
     SECURE_KERNEL = 0xF
 } SceProgramType;
 
@@ -175,5 +181,40 @@ typedef struct _SceSelfExtendedInfo {
     uint64_t FirmwareVersion;
     uint8_t Digest[0x20];
 } SceSelfExtendedInfo;
+
+// From: https://github.com/red-prig/fpPS4/blob/04cefd43e6fddd1ab033e7980cd356d14c964905/sys/sys_types.pas#L422
+typedef struct _SceModuleParam {
+    uint64_t Size;
+    uint64_t Magic;
+    uint64_t SdkVersion;
+} SceModuleParam;
+
+// From: https://github.com/shadps4-emu/shadPS4/blob/4621b6a1f486dc1f982d525a2fcec0f68f01c30b/src/core/linker.h
+typedef struct _SceKernelMemoryParameters {
+    uint64_t Size;
+    uint64_t* ExtendedPageTable;
+    uint64_t* FlexibleMemorySize;
+    uint8_t* ExtendedMemory0;
+    uint64_t* ExtendedGpuPageTable;
+    uint8_t* ExtendedMemory1;
+    uint64_t* ExtendedCpuPageTable;
+} SceKernelMemoryParameters;
+static_assert(sizeof(SceKernelMemoryParameters) == 0x38, "SceKernelMemoryParameters size mismatch");
+
+typedef struct _SceProcessParam {
+    uint64_t Size;
+    uint32_t Magic;
+    uint32_t EntryCount;
+    uint64_t SdkVersion;
+    char* ProcessName;
+    char* MainThreadName;
+    uint32_t* MainThreadPriority;
+    uint32_t* MainThreadStackSize;
+    void* LibcParam;
+    SceKernelMemoryParameters* KernelMemoryParam;
+    void* FsParam;
+    uint32_t* ProcessPreloadEnable;
+    uint64_t Unknown0;
+} SceProcessParam;
 
 #endif //CREATE_FSELF_CPP_SCEHEADERS_HPP
