@@ -1436,13 +1436,21 @@ int main(int p_ArgCount, char* p_Args[])
     s_InputElf.add(s_SceFileNameEntry);
     s_InputElf.add(s_SceFingerprintEntry);
 
-    // SLOP: PRX-specific DT_FLAGS/DF_TEXTREL (PLAN.md Phase 9 point 4) - confirmed real (the
-    // reference OELF has FLAGS: TEXTREL set), restoring the old ELFIO-era dead code's intent with
-    // LIEF's own DynamicEntryFlags helper instead of manual tag/value pairs. stub_sample's own
-    // rebuilt `.dynamic` has no DT_FLAGS entry at all by default (confirmed via readelf -d before
-    // this rework), so this normally adds one fresh - but ORs into any pre-existing value instead
-    // of blindly overwriting it, in case a real project's own build already sets other DF_* bits.
-    if (s_Config.Type == Config::ExecutableType::Prx) {
+    // SLOP: DT_FLAGS/DF_TEXTREL (PLAN.md Phase 9 point 4) - restoring the old ELFIO-era dead
+    // code's intent with LIEF's own DynamicEntryFlags helper instead of manual tag/value pairs,
+    // but NOT gated to Config::ExecutableType::Prx the way that dead code assumed (never actually
+    // confirmed, just sketched). Section 9 validation against the real reference OELF
+    // (PS4_Project1.elf) disproved that assumption directly: it has DT_FLAGS/DF_TEXTREL set and is
+    // ET_SCE_EXEC_ASLR (`readelf -h`), not PRX - matching PLAN.md ground-truth point 17's same
+    // finding on two other real EBOOT-type samples. No PRX sample has ever been available to
+    // confirm the PRX side either way, so applying this unconditionally (every executable type)
+    // is the best-supported choice given 3-for-3 real evidence on the EBOOT side and zero evidence
+    // either way on PRX - revisit if a real PRX sample ever turns up without DF_TEXTREL set.
+    // stub_sample's own rebuilt `.dynamic` has no DT_FLAGS entry at all by default (confirmed via
+    // readelf -d before this rework), so this normally adds one fresh - but ORs into any
+    // pre-existing value instead of blindly overwriting it, in case a real project's own build
+    // already sets other DF_* bits.
+    {
         uint64_t s_ExistingFlags = 0;
         for (const auto& s_Entry : s_InputElf.dynamic_entries()) {
             if (s_Entry.tag() == LIEF::ELF::DynamicEntry::TAG::FLAGS) {
@@ -1456,8 +1464,14 @@ int main(int p_ArgCount, char* p_Args[])
             s_ExistingFlags | static_cast<uint64_t>(LIEF::ELF::DynamicEntryFlags::FLAG::TEXTREL)));
 
         if (g_Verbose)
-            std::cout << std::format("{}info: DT_FLAGS set to 0x{:x} (DF_TEXTREL) for PRX output.{}",
+            std::cout << std::format("{}info: DT_FLAGS set to 0x{:x} (DF_TEXTREL).{}",
                 KINFO, s_ExistingFlags | static_cast<uint64_t>(LIEF::ELF::DynamicEntryFlags::FLAG::TEXTREL), KNRM) << std::endl;
+
+        // The reference OELF has both the modern DT_FLAGS/DF_TEXTREL bit above and the older,
+        // standalone DT_TEXTREL presence-marker tag (value conventionally ignored/0) side by side
+        // - add it too for structural fidelity, not just the newer-style flag.
+        if (!s_InputElf.get(LIEF::ELF::DynamicEntry::TAG::TEXTREL))
+            s_InputElf.add(LIEF::ELF::DynamicEntry(LIEF::ELF::DynamicEntry::TAG::TEXTREL, 0));
     }
 
     // Attach PT_SCE_DYNLIBDATA with Sections 4-7's finished buffer as its content - every
@@ -1531,11 +1545,27 @@ int main(int p_ArgCount, char* p_Args[])
         s_AttachedSpecialSegment->content(s_SceSpecialData);
     }
 
-    // Update the ELF type
-    // s_InputElf.set_type(s_ElfType);
-
     // Save the output elf file
     s_InputElfInfo.GetElfFile().write(s_Config.OutputFilePath);
+
+    // SLOP: set the real e_type (ET_SCE_EXEC/ET_SCE_EXEC_ASLR, from Utils::GetSceElfType() at the
+    // top of main) - noticed as a gap during Phase 10 validation (IMPLEMENT.md Section 9): without
+    // this, the output kept the input ELF's own standard DYN/EXEC e_type instead of the real SCE
+    // one. Tried the obvious fix first (s_InputElf.header().file_type(...) before write()) and it
+    // was worse than the gap: LIEF::ELF::Builder's constructor hard std::abort()s for any
+    // FILE_TYPE outside {CORE, DYN, EXEC, REL} - it has no path at all for OS-specific extension
+    // values, our SCE types included, so going through LIEF's object model here kills the entire
+    // write instead of just warning like the DynamicEntry-tag cases. Since e_type is just 2 bytes
+    // right after the 16-byte e_ident (a fixed, well-known offset for every valid ELF file
+    // regardless of what's in it), patched it directly in the just-written file's raw bytes
+    // instead - simpler and safer than fighting LIEF's builder over a value it flatly refuses to
+    // serialize.
+    {
+        std::fstream s_OutputFile(s_Config.OutputFilePath, std::ios::in | std::ios::out | std::ios::binary);
+        s_OutputFile.seekp(0x10);
+        s_OutputFile.write(reinterpret_cast<const char*>(&s_ElfType), sizeof(s_ElfType));
+    }
+
     return 0;
 }
 
