@@ -344,7 +344,7 @@ int main(int p_ArgCount, char* p_Args[])
     auto& s_InputElf = s_InputElfInfo.GetElfFile();
 
     auto s_ElfType = static_cast<uint16_t>(LIEF::ELF::Header::FILE_TYPE::NONE);
-    if (!Utils::GetSceElfType(s_InputElf, s_ElfType)) {
+    if (!Utils::GetSceElfType(s_InputElf, s_Config.Type, s_ElfType)) {
         std::cerr << std::format("{}err: could not determine elf type.{}", KERROR, KNRM) << std::endl;
         return -7;
     }

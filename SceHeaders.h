@@ -213,8 +213,8 @@ typedef struct _SceProcessParam {
     void* LibcParam;
     SceKernelMemoryParameters* KernelMemoryParam;
     void* FsParam;
-    uint32_t* ProcessPreloadEnable;
-    uint64_t Unknown0;
+    // uint32_t* ProcessPreloadEnable; // Unsure
+    // uint64_t Unknown0; // Unsure?
 } SceProcessParam;
 
 #endif //CREATE_FSELF_CPP_SCEHEADERS_HPP

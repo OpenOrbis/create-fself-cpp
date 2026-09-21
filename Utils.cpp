@@ -10,7 +10,17 @@
 #include "SceHeaders.h"
 #include "LIEF/ELF/Binary.hpp"
 
-bool Utils::GetSceElfType(const LIEF::ELF::Binary &p_Elf, uint16_t& p_DeterminedType) {
+bool Utils::GetSceElfType(const LIEF::ELF::Binary &p_Elf, const Config::ExecutableType p_ExecutableType, uint16_t& p_DeterminedType) {
+    // SLOP: IMPLEMENT_PRX.md work item A - a PRX's own pre-SCE input is ET_DYN-shaped too, exactly
+    // like an ASLR-enabled EBOOT's input (both real PRX samples confirmed DYN), so file_type()
+    // alone can never distinguish "ASLR EBOOT" from "PRX" - that can only come from the user's own
+    // -t prx/-t eboot choice. Short-circuit on it before falling back to the EBOOT-only logic
+    // below, confirmed against two real PRX samples (both ET_SCE_DYNAMIC, 0xFE18).
+    if (p_ExecutableType == Config::ExecutableType::Prx) {
+        p_DeterminedType = ET_SCE_DYNAMIC;
+        return true;
+    }
+
     const auto s_FileType = p_Elf.header().file_type();
 
     // SLOP: ASLR vs. non-ASLR is determined by the input's file_type (DYN = base-relative,

@@ -10,13 +10,18 @@
 #include <span>
 #include <vector>
 
+#include "Config.h"
+
 namespace LIEF::ELF {
     class Binary;
 }
 
 class Utils {
 public:
-    static bool GetSceElfType(const LIEF::ELF::Binary &p_Elf, uint16_t& p_DeterminedType);
+    // SLOP: takes the requested output type (IMPLEMENT_PRX.md work item A) because the input
+    // ELF's own DYN/EXEC file_type can't distinguish "build this as an ASLR EBOOT" from "build
+    // this as a PRX" - a PRX's pre-SCE input is itself DYN-shaped too, same as an ASLR EBOOT's.
+    static bool GetSceElfType(const LIEF::ELF::Binary &p_Elf, Config::ExecutableType p_ExecutableType, uint16_t& p_DeterminedType);
     static std::string base64_encode(std::span<const uint8_t> in);
     static std::string EncodeName(const std::string_view& p_Name);
     static char EncodeIndex(const uint32_t p_Index);
