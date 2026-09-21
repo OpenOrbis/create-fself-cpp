@@ -22,6 +22,7 @@ FetchContent_Declare(
         LIEF
         GIT_REPOSITORY https://github.com/lief-project/LIEF.git
         GIT_TAG 1.0.0
+        GIT_SHALLOW 1
         SOURCE_DIR ${PROJECT_SOURCE_DIR}/deps/LIEF
 )
 FetchContent_MakeAvailable(LIEF)
@@ -31,6 +32,7 @@ FetchContent_Declare(
         json
         GIT_REPOSITORY https://github.com/nlohmann/json.git
         GIT_TAG v3.11.3
+        GIT_SHALLOW 1
         SOURCE_DIR ${PROJECT_SOURCE_DIR}/deps/json
 )
 FetchContent_MakeAvailable(json)
