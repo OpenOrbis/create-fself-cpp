@@ -329,6 +329,27 @@ bool LoadOverrides(const std::filesystem::path& p_Path, std::map<std::string, Im
 // TIP To <b>Run</b> code, press <shortcut actionId="Run"/> or click the <icon src="AllIcons.Actions.Execute"/> icon in the gutter.
 int main(int p_ArgCount, char* p_Args[])
 {
+    #if defined(WIN32)
+    // Requested by red_prig
+    auto s_ConsoleHandle = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (s_ConsoleHandle != INVALID_HANDLE_VALUE)
+    {
+        DWORD s_ConsoleMode = 0;
+        if (GetConsoleMode(s_ConsoleHandle, &s_ConsoleMode)) 
+            SetConsoleMode(s_ConsoleHandle, s_ConsoleMode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+        
+    }
+
+    s_ConsoleHandle = GetStdHandle(STD_ERROR_HANDLE);
+    if (s_ConsoleHandle != INVALID_HANDLE_VALUE)
+    {
+        DWORD s_ConsoleMode = 0;
+        if (GetConsoleMode(s_ConsoleHandle, &s_ConsoleMode)) 
+            SetConsoleMode(s_ConsoleHandle, s_ConsoleMode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+        
+    }
+    #endif
+    
     // Create a new command line parser
     argh::parser cmdl;
     cmdl.add_params({
