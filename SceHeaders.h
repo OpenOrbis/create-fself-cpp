@@ -92,19 +92,22 @@ typedef struct _SceLibraryInfo {
     };
 } SceLibraryInfo;
 
+// packed: natural alignment would pad Alignment to a 4-byte boundary, pushing Id to
+// offset 8 - outside Value's 8 bytes entirely (confirmed empirically: sizeof() was 16,
+// not 8, silently dropping Id on both encode and decode).
+#pragma pack(push, 1)
 typedef struct _SceLibAttribute {
     union {
         uint64_t Value;
-        // packed: natural alignment would pad Alignment to a 4-byte boundary, pushing Id to
-        // offset 8 - outside Value's 8 bytes entirely (confirmed empirically: sizeof() was 16,
-        // not 8, silently dropping Id on both encode and decode).
-        struct __attribute__((packed)) {
+        struct {
             uint16_t Attribute;
             uint32_t Alignment;
             uint16_t Id;
         };
     };
 } SceLibAttribute;
+#pragma pack(pop)
+static_assert(sizeof(SceLibAttribute) == 8, "SceLibAttribute must be exactly 8 bytes");
 
 typedef struct _SceComment {
     char Magic[4]; // PATH

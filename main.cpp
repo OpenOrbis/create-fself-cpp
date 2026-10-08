@@ -80,7 +80,8 @@ struct ExportedSymbol {
 // on-disk structs in SceHeaders.h instead. Packed defensively (this struct's field widths don't
 // actually need it - 4+1+1+2+8+8 already sums to a naturally 8-aligned 24 bytes - but
 // SceLibAttribute's silent padding bug earlier is reason enough to not assume).
-struct __attribute__((packed)) Elf64Sym {
+#pragma pack(push, 1)
+struct Elf64Sym {
     uint32_t st_name;
     uint8_t st_info;
     uint8_t st_other;
@@ -88,16 +89,19 @@ struct __attribute__((packed)) Elf64Sym {
     uint64_t st_value;
     uint64_t st_size;
 };
+#pragma pack(pop)
 static_assert(sizeof(Elf64Sym) == 0x18, "Elf64Sym must be exactly 0x18 bytes (DT_SCE_SYMENT)");
 
 // SLOP: A standard on-disk Elf64_Rela entry (PLAN.md Phase 8 - DT_SCE_JMPREL/DT_SCE_RELA are
 // standard Elf64_Rela arrays, no custom layout). Same rationale as Elf64Sym above for defining
 // this by hand instead of reusing LIEF's private one.
-struct __attribute__((packed)) Elf64Rela {
+#pragma pack(push, 1)
+struct Elf64Rela {
     uint64_t r_offset;
     uint64_t r_info;
     int64_t r_addend;
 };
+#pragma pack(pop)
 static_assert(sizeof(Elf64Rela) == 0x18, "Elf64Rela must be exactly 0x18 bytes (DT_SCE_RELAENT)");
 
 bool LoadOverrides(const std::filesystem::path& p_Path, std::map<std::string, ImportOverride>& p_Overrides);

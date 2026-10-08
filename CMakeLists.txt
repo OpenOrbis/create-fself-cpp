@@ -1,22 +1,29 @@
-cmake_minimum_required(VERSION 3.10)
+cmake_minimum_required(VERSION 3.25)
 
 project(create_fself_cpp)
 
 include(ExternalProject)
 include(FetchContent)
 
-set(BUILD_SAMPLE OFF)
+option(BUILD_SAMPLE "Build PS4 stub sample (needs ELF toolchain)" OFF)
 
 set(CMAKE_CXX_STANDARD 26)
 
 include_directories(${PROJECT_SOURCE_DIR}/deps)
+
+if (MSVC)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
 
 add_compile_definitions($<$<CONFIG:Debug>:CDEBUG=1>)
 
 #add_compile_options(-fsanitize=address)
 #add_link_options(-fsanitize=address)
 
-#set(OPENSSL_USE_STATIC_LIBS TRUE)
+if (WIN32)
+    set(OPENSSL_USE_STATIC_LIBS TRUE)
+    set(OPENSSL_MSVC_STATIC_RT TRUE)
+endif()
 find_package(OpenSSL REQUIRED)
 
 # Disable a bunch of crap we don't need from LIEF to speed up the build
@@ -57,6 +64,11 @@ add_executable(create_fself_cpp
 
 target_link_libraries(create_fself_cpp OpenSSL::Crypto LIEF::LIEF nlohmann_json::nlohmann_json)
 
-if (BUILD_SAMPLE)
-        add_subdirectory(stub_sample)
+if (MSVC)
+    target_compile_options(create_fself_cpp PRIVATE /bigobj /utf-8 /permissive- /Zc:__cplusplus)
+    target_compile_definitions(create_fself_cpp PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
+endif()
+
+if (BUILD_SAMPLE AND NOT WIN32)
+    add_subdirectory(stub_sample)
 endif()

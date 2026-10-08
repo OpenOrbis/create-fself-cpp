@@ -1,0 +1,77 @@
+name: Build create_fself_cpp (Windows)
+
+on:
+  push:
+    paths-ignore:
+      - "**/*.md"
+      - '**/*.txt'
+  pull_request:
+    paths-ignore:
+      - "**/*.md"
+      - '**/*.txt'
+  workflow_dispatch:
+
+env:
+  VCPKG_TRIPLET: x64-windows-static
+  VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}/vcpkg-cache
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v6
+
+      - name: Setup cmake
+        uses: jwlawson/actions-setup-cmake@v2
+        with:
+          cmake-version: 'latest'
+
+      - name: Check cmake version
+        run: cmake --version
+
+      - name: Create vcpkg binary cache directory
+        shell: bash
+        run: mkdir -p "$VCPKG_DEFAULT_BINARY_CACHE"
+
+      - name: Cache vcpkg binaries
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
+          key: vcpkg-${{ env.VCPKG_TRIPLET }}-openssl-${{ runner.os }}
+
+      - name: Install OpenSSL (static, static CRT)
+        shell: bash
+        run: |
+          "$VCPKG_INSTALLATION_ROOT/vcpkg" install openssl:$VCPKG_TRIPLET
+
+      - name: Create CMAKE files
+        working-directory: .
+        shell: bash
+        run: >
+          cmake . -Bbuild -A x64
+          -DCMAKE_TOOLCHAIN_FILE="$VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake"
+          -DVCPKG_TARGET_TRIPLET=$VCPKG_TRIPLET
+
+      - name: Build Toolchain
+        working-directory: .
+        run: cmake --build build --config Release --clean-first --parallel
+
+      - name: Verify no non-system DLL dependencies
+        working-directory: .
+        shell: pwsh
+        run: |
+          $vsPath = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $dumpbin = Get-ChildItem "$vsPath\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -First 1
+          $deps = & $dumpbin.FullName /nologo /dependents build\Release\create_fself_cpp.exe
+          $deps
+          if ($deps -match '(?i)(libcrypto|libssl|vcruntime|msvcp)[^ ]*\.dll') {
+            throw "create_fself_cpp.exe still depends on a non-system DLL"
+          }
+
+      - name: Upload toolchain
+        uses: actions/upload-artifact@v6
+        with:
+          name: create_fself_cpp-msvc
+          path: build/Release/create_fself_cpp.exe
+          if-no-files-found: error
