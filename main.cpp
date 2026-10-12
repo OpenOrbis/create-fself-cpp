@@ -16,6 +16,7 @@
 #include "SceHeaders.h"
 #include "Config.h"
 #include "Utils.h"
+#include "Layout.h"
 
 
 #define KNRM  "\x1B[0m"
@@ -111,6 +112,11 @@ std::map<std::string, std::vector<std::string>> g_ModuleLibraryMap;
 bool g_Verbose = false;
 
 std::vector<std::shared_ptr<ElfInfo>> LoadLibraries(const std::filesystem::path& p_Path);
+
+void PrintLayoutIssues(const std::vector<LayoutIssue>& p_Issues) {
+    for (const auto& s_Issue : p_Issues)
+        std::cerr << std::format("{}warn: {}. {}.{}", KWARN, s_Issue.Message, s_Issue.Fix, KNRM) << std::endl;
+}
 
 bool ParseConfig(const argh::parser &p_ArgParser, Config& p_Config) {
     // Hold our arguments
@@ -378,6 +384,10 @@ int main(int p_ArgCount, char* p_Args[])
     ElfInfo s_InputElfInfo(s_Config.InputFilePath);
     auto& s_InputElf = s_InputElfInfo.GetElfFile();
 
+    // LIEF moves .dynamic into a new PT_LOAD if the final entries outgrow this
+    const auto* s_InputDynamic = s_InputElf.get(LIEF::ELF::Segment::TYPE::DYNAMIC);
+    const uint64_t s_OriginalDynamicSize = s_InputDynamic != nullptr ? s_InputDynamic->physical_size() : 0;
+
     auto s_ElfType = static_cast<uint16_t>(LIEF::ELF::Header::FILE_TYPE::NONE);
     if (!Utils::GetSceElfType(s_InputElf, s_Config.Type, s_ElfType)) {
         std::cerr << std::format("{}err: could not determine elf type.{}", KERROR, KNRM) << std::endl;
@@ -445,6 +455,8 @@ int main(int p_ArgCount, char* p_Args[])
                 std::cout << std::format("\t{} ({}){}", s_Export.Name, s_Export.IsFunction ? "function" : "object", KNRM) << std::endl;
         }
     }
+
+    PrintLayoutIssues(Layout::CheckInputLayout(s_InputElf, s_Config.Type, s_ExportedSymbols.size()));
 
     // SLOP: Load overrides (if any) before resolving imports, so ambiguous symbols can be
     // user-resolved instead of falling back to the deterministic-but-arbitrary first-found pick.
@@ -1698,6 +1710,8 @@ int main(int p_ArgCount, char* p_Args[])
 
         s_AttachedSpecialSegment->content(s_SceSpecialData);
     }
+
+    PrintLayoutIssues(Layout::CheckDynamicRoom(s_InputElf, s_Config.Type, s_OriginalDynamicSize));
 
     // Save the output elf file
     s_InputElfInfo.GetElfFile().write(s_Config.OutputFilePath);
