@@ -14,8 +14,20 @@ struct LayoutIssue {
     // What is wrong with the input
     std::string Message;
 
-    // How to fix it
+    // How to fix it (empty for output self-check failures)
     std::string Fix;
+
+    // Whether the problem changes the output's segment layout (as opposed to e.g. a missing
+    // param section or OS/ABI); the output self-check only runs when no such issue was found
+    bool AffectsLayout = false;
+};
+
+// An input PT_LOAD as linked, before create_fself_cpp modifies anything
+struct LoadSnapshot {
+    uint64_t VirtualAddress;
+    uint64_t MemorySize;
+    uint64_t Alignment;
+    bool Executable;
 };
 
 namespace Layout {
@@ -36,6 +48,15 @@ namespace Layout {
 
     // Checks run on the input right after parsing. p_ExportCount is the PRX export scan's result.
     std::vector<LayoutIssue> CheckInputLayout(const LIEF::ELF::Binary& p_Elf, Config::ExecutableType p_Type, size_t p_ExportCount);
+
+    std::vector<LoadSnapshot> SnapshotLoads(const LIEF::ELF::Binary& p_Elf);
+
+    // Checks a finished OELF: R E, optional PT_SCE_RELRO and RW only, in that order, 16 KiB
+    // aligned, param header inside RW. With p_InputLoads, every input PT_LOAD must keep its address
+    // and size (R E may grow up to its page end, where the program header table goes).
+    // p_ExpectParam requires the param header to exist.
+    std::vector<LayoutIssue> CheckOutputLayout(const LIEF::ELF::Binary& p_Elf, Config::ExecutableType p_Type,
+        const std::vector<LoadSnapshot>* p_InputLoads, bool p_ExpectParam);
 
     // Run just before writing: LIEF moves .dynamic into a new PT_LOAD if the entries no longer fit
     // in the input's PT_DYNAMIC (p_OriginalDynamicSize, captured right after parsing).

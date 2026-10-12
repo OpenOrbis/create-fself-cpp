@@ -103,7 +103,7 @@ std::vector<LayoutIssue> Layout::CheckInputLayout(const LIEF::ELF::Binary& p_Elf
     if (s_Loads.size() > 3 || s_NonRelroLoads > 2) {
         s_Issues.push_back({
             std::format("input has {} PT_LOAD segments; the PS4 loader accepts only R E, RELRO and RW", s_Loads.size()),
-            s_LinkHint
+            s_LinkHint, true
         });
     }
 
@@ -112,7 +112,7 @@ std::vector<LayoutIssue> Layout::CheckInputLayout(const LIEF::ELF::Binary& p_Elf
         if (s_Load->alignment() < PageSize || s_Load->virtual_address() % PageSize != 0) {
             s_Issues.push_back({
                 std::format("PT_LOAD at 0x{:x} is aligned to 0x{:x}; PS4 segments must be aligned to 16 KiB (0x{:x})", s_Load->virtual_address(), s_Load->alignment(), PageSize),
-                LinkHint(p_Type, "-z max-page-size=0x4000")
+                LinkHint(p_Type, "-z max-page-size=0x4000"), true
             });
             break;
         }
@@ -123,7 +123,7 @@ std::vector<LayoutIssue> Layout::CheckInputLayout(const LIEF::ELF::Binary& p_Elf
         if (s_Load != s_RelroLoad && IsReadOnly(*s_Load)) {
             s_Issues.push_back({
                 std::format("read-only PT_LOAD at 0x{:x}; read-only data such as .rodata must be in the R E segment", s_Load->virtual_address()),
-                s_LinkHint
+                s_LinkHint, true
             });
             break;
         }
@@ -148,7 +148,7 @@ std::vector<LayoutIssue> Layout::CheckInputLayout(const LIEF::ELF::Binary& p_Elf
         if (!s_Inside) {
             s_Issues.push_back({
                 std::format(".got.plt at 0x{:x} is outside RELRO (lazy binding)", s_GotPltStart),
-                LinkHint(p_Type, "-z now")
+                LinkHint(p_Type, "-z now"), true
             });
         }
     }
@@ -159,7 +159,7 @@ std::vector<LayoutIssue> Layout::CheckInputLayout(const LIEF::ELF::Binary& p_Elf
     if (!HasRoomForPhdrTable(p_Elf, &s_Available, &s_Required)) {
         s_Issues.push_back({
             std::format("only 0x{:x} bytes free after a PT_LOAD for the program header table (0x{:x} needed); the layout will shift by 0x1000 and lose 16 KiB alignment", s_Available, s_Required),
-            s_LinkHint
+            s_LinkHint, true
         });
     }
 
@@ -183,7 +183,7 @@ std::vector<LayoutIssue> Layout::CheckInputLayout(const LIEF::ELF::Binary& p_Elf
             if (s_Rank < s_LastRank) {
                 s_Issues.push_back({
                     "PT_LOAD segments are not ordered R E, RELRO, RW by address; the output will not load",
-                    s_LinkHint
+                    s_LinkHint, true
                 });
                 break;
             }
@@ -249,6 +249,108 @@ std::vector<LayoutIssue> Layout::CheckDynamicRoom(const LIEF::ELF::Binary& p_Elf
 
     return {{
         std::format(".dynamic needs 0x{:x} bytes but the input reserved 0x{:x}; it will be moved into an extra PT_LOAD", s_Needed, p_OriginalDynamicSize),
-        LinkHint(p_Type)
+        LinkHint(p_Type), true
     }};
+}
+
+std::vector<LoadSnapshot> Layout::SnapshotLoads(const LIEF::ELF::Binary& p_Elf) {
+    std::vector<LoadSnapshot> s_Loads;
+    for (const auto& s_Segment : p_Elf.segments()) {
+        if (s_Segment.is_load())
+            s_Loads.push_back({ s_Segment.virtual_address(), s_Segment.virtual_size(), s_Segment.alignment(), s_Segment.has(Segment::FLAGS::X) });
+    }
+    return s_Loads;
+}
+
+std::vector<LayoutIssue> Layout::CheckOutputLayout(const LIEF::ELF::Binary& p_Elf, Config::ExecutableType p_Type,
+    const std::vector<LoadSnapshot>* p_InputLoads, bool p_ExpectParam) {
+    std::vector<LayoutIssue> s_Issues;
+    const auto s_Add = [&](std::string p_Message) { s_Issues.push_back({ std::move(p_Message), "", true }); };
+
+    const Segment* s_Text = nullptr;
+    const Segment* s_Data = nullptr;
+    size_t s_LoadCount = 0;
+    size_t s_RelroCount = 0;
+    const Segment* s_Relro = nullptr;
+    for (const auto& s_Segment : p_Elf.segments()) {
+        if (s_Segment.is_load()) {
+            ++s_LoadCount;
+            if (s_Segment.has(Segment::FLAGS::X))
+                s_Text = &s_Segment;
+            else if (s_Segment.has(Segment::FLAGS::W))
+                s_Data = &s_Segment;
+        } else if (s_Segment.type() == static_cast<Segment::TYPE>(PT_SCE_RELRO)) {
+            ++s_RelroCount;
+            s_Relro = &s_Segment;
+        }
+    }
+
+    // R E, optional PT_SCE_RELRO, RW - nothing else loadable
+    if (s_LoadCount != 2 || s_Text == nullptr || s_Data == nullptr)
+        s_Add(std::format("output has {} PT_LOAD segments; expected exactly one R E and one RW", s_LoadCount));
+    if (s_RelroCount > 1)
+        s_Add(std::format("output has {} PT_SCE_RELRO segments; expected at most one", s_RelroCount));
+    if (p_Elf.has(Segment::TYPE::GNU_RELRO))
+        s_Add("output still has a GNU_RELRO segment");
+
+    // Address order and overlap
+    std::vector<const Segment*> s_Ordered;
+    for (const auto* s_Segment : { s_Text, s_Relro, s_Data }) {
+        if (s_Segment != nullptr)
+            s_Ordered.push_back(s_Segment);
+    }
+    for (size_t i = 0; i + 1 < s_Ordered.size(); ++i) {
+        if (s_Ordered[i]->virtual_address() + s_Ordered[i]->virtual_size() > s_Ordered[i + 1]->virtual_address()) {
+            s_Add("loadable segments are not ordered R E, RELRO, RW by address, or overlap");
+            break;
+        }
+    }
+
+    // 16 KiB alignment
+    for (const auto* s_Segment : s_Ordered) {
+        if (s_Segment->virtual_address() % PageSize != 0 || s_Segment->file_offset() % PageSize != s_Segment->virtual_address() % PageSize) {
+            s_Add(std::format("loadable segment at 0x{:x} (file offset 0x{:x}) is not 16 KiB aligned", s_Segment->virtual_address(), s_Segment->file_offset()));
+            break;
+        }
+    }
+
+    // Param header: at most one, of the right type, inside RW
+    const bool s_IsPrx = p_Type == Config::ExecutableType::Prx;
+    const auto s_ParamType = static_cast<Segment::TYPE>(s_IsPrx ? PT_SCE_MODULE_PARAM : PT_SCE_PROC_PARAM);
+    const auto* s_ParamName = s_IsPrx ? "PT_SCE_MODULE_PARAM" : "PT_SCE_PROC_PARAM";
+    size_t s_ParamCount = 0;
+    for (const auto& s_Segment : p_Elf.segments()) {
+        if (s_Segment.type() != s_ParamType)
+            continue;
+
+        ++s_ParamCount;
+        const bool s_Inside = s_Data != nullptr &&
+            s_Segment.virtual_address() >= s_Data->virtual_address() &&
+            s_Segment.virtual_address() + s_Segment.virtual_size() <= s_Data->virtual_address() + s_Data->virtual_size();
+        if (!s_Inside)
+            s_Add(std::format("{} at 0x{:x} is not inside the RW segment", s_ParamName, s_Segment.virtual_address()));
+    }
+    if (s_ParamCount > 1)
+        s_Add(std::format("output has {} {} headers; expected one", s_ParamCount, s_ParamName));
+    if (s_ParamCount == 0 && p_ExpectParam)
+        s_Add(std::format("output has no {} header", s_ParamName));
+
+    // Every input PT_LOAD keeps its address and size
+    if (p_InputLoads != nullptr) {
+        for (const auto& s_Input : *p_InputLoads) {
+            const Segment* s_Match = nullptr;
+            for (const auto* s_Segment : s_Ordered) {
+                if (s_Segment->virtual_address() == s_Input.VirtualAddress)
+                    s_Match = s_Segment;
+            }
+
+            const auto s_PageEnd = (s_Input.MemorySize + s_Input.Alignment - 1) / std::max<uint64_t>(s_Input.Alignment, 1) * s_Input.Alignment;
+            const bool s_Kept = s_Match != nullptr && (s_Match->virtual_size() == s_Input.MemorySize ||
+                (s_Input.Executable && s_Match->virtual_size() > s_Input.MemorySize && s_Match->virtual_size() <= s_PageEnd));
+            if (!s_Kept)
+                s_Add(std::format("input PT_LOAD at 0x{:x} (size 0x{:x}) was moved or resized", s_Input.VirtualAddress, s_Input.MemorySize));
+        }
+    }
+
+    return s_Issues;
 }

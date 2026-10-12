@@ -5,13 +5,18 @@ signing.
 
 ```
 create_fself_cpp -i <input elf> -o <output oelf> -l <stub .so directory> -t eboot|prx [-p <project name>] [-r <overrides.json>]
+create_fself_cpp --check-layout -i <elf or oelf> [-t eboot|prx]
 ```
+
+`--check-layout` only checks a file's segment layout and exits (code 1 if anything is reported). A
+finished OELF is checked against the PS4 layout; an input ELF is checked for what the conversion
+needs (see below).
 
 ## Building input ELFs for the PS4
 
-The PS4 loader expects exactly three loadable regions, in this order: `R E` (code and read-only
-data), `PT_SCE_RELRO` (GOT and other relocated read-only data) and `RW` (data and bss). All three
-are aligned to 16 KiB. A default link doesn't produce that layout, so build your input like this.
+The PS4 loader expects at most three loadable regions, in this order: `R E` (code and read-only
+data), `PT_SCE_RELRO` (GOT and other relocated read-only data, optional) and `RW` (data and bss),
+all aligned to 16 KiB. A default link doesn't produce that layout, so build your input like this.
 
 ### Compile with the PS4 triple
 

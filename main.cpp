@@ -135,9 +135,76 @@ bool g_Verbose = false;
 
 std::vector<std::shared_ptr<ElfInfo>> LoadLibraries(const std::filesystem::path& p_Path);
 
-void PrintLayoutIssues(const std::vector<LayoutIssue>& p_Issues) {
-    for (const auto& s_Issue : p_Issues)
-        std::cerr << std::format("{}warn: {}. {}.{}", KWARN, s_Issue.Message, s_Issue.Fix, KNRM) << std::endl;
+// Reads a whole string parameter; operator>> would stop at the first space (e.g. in a path)
+bool GetStringParam(const argh::parser& p_ArgParser, std::initializer_list<const char* const> p_Names, std::string& p_Value) {
+    auto s_Stream = p_ArgParser(p_Names);
+    if (!s_Stream)
+        return false;
+
+    p_Value = s_Stream.str();
+    return true;
+}
+
+void PrintLayoutIssues(const std::vector<LayoutIssue>& p_Issues, const char* p_Prefix = "") {
+    for (const auto& s_Issue : p_Issues) {
+        std::cerr << std::format("{}warn: {}{}.{}{}", KWARN, p_Prefix, s_Issue.Message,
+            s_Issue.Fix.empty() ? "" : std::format(" {}.", s_Issue.Fix), KNRM) << std::endl;
+    }
+}
+
+bool HasLayoutIssue(const std::vector<LayoutIssue>& p_Issues) {
+    return std::ranges::any_of(p_Issues, &LayoutIssue::AffectsLayout);
+}
+
+// A PRX export: a defined (not imported) GLOBAL FUNC/OBJECT dynamic symbol
+bool IsExportedSymbol(const LIEF::ELF::Symbol& p_Symbol) {
+    const auto s_Type = p_Symbol.type();
+    return !p_Symbol.is_imported() &&
+        p_Symbol.binding() == LIEF::ELF::Symbol::BINDING::GLOBAL &&
+        (s_Type == LIEF::ELF::Symbol::TYPE::FUNC || s_Type == LIEF::ELF::Symbol::TYPE::OBJECT);
+}
+
+// --check-layout: run the layout checks on one file and exit. A finished OELF (SCE e_type) gets
+// the output checks, with its type taken from e_type; any other ELF gets the input checks for -t.
+int RunCheckLayout(const argh::parser& p_ArgParser) {
+    std::string s_Path;
+    if (!GetStringParam(p_ArgParser, {"-i", "--input"}, s_Path) || !std::filesystem::exists(s_Path)) {
+        std::cerr << std::format("{}err: --check-layout needs an existing -i/--input file.{}", KERROR, KNRM) << std::endl;
+        return -1;
+    }
+
+    auto s_Elf = LIEF::ELF::Parser::parse(s_Path);
+    if (s_Elf == nullptr) {
+        std::cerr << std::format("{}err: could not parse {}.{}", KERROR, s_Path, KNRM) << std::endl;
+        return -1;
+    }
+
+    uint16_t s_EType = 0;
+    {
+        std::ifstream s_File(s_Path, std::ios::binary);
+        s_File.seekg(0x10);
+        s_File.read(reinterpret_cast<char*>(&s_EType), sizeof(s_EType));
+    }
+
+    std::vector<LayoutIssue> s_Issues;
+    if (s_EType == ET_SCE_EXEC || s_EType == ET_SCE_EXEC_ASLR || s_EType == ET_SCE_DYNAMIC) {
+        const auto s_Type = s_EType == ET_SCE_DYNAMIC ? Config::ExecutableType::Prx : Config::ExecutableType::Eboot;
+        s_Issues = Layout::CheckOutputLayout(*s_Elf, s_Type, nullptr, false);
+    } else {
+        std::string s_TypeName = "eboot";
+        p_ArgParser({"-t", "--type"}) >> s_TypeName;
+        const auto s_Type = s_TypeName == "prx" ? Config::ExecutableType::Prx : Config::ExecutableType::Eboot;
+        size_t s_Exports = 0;
+        for (const auto& s_Symbol : s_Elf->dynamic_symbols())
+            s_Exports += IsExportedSymbol(s_Symbol) ? 1 : 0;
+        s_Issues = Layout::CheckInputLayout(*s_Elf, s_Type, s_Exports);
+    }
+
+    PrintLayoutIssues(s_Issues);
+    if (s_Issues.empty())
+        std::cout << std::format("{}info: {}: layout OK.{}", KINFO, s_Path, KNRM) << std::endl;
+
+    return s_Issues.empty() ? 0 : 1;
 }
 
 bool ParseConfig(const argh::parser &p_ArgParser, Config& p_Config) {
@@ -165,7 +232,7 @@ bool ParseConfig(const argh::parser &p_ArgParser, Config& p_Config) {
         g_Verbose = true;
 
     // Get the input file path
-    if (!(p_ArgParser({"-i", "--input"}) >> s_InputFilePath)) {
+    if (!GetStringParam(p_ArgParser, {"-i", "--input"}, s_InputFilePath)) {
         std::cerr << std::format("{}err: input file path is required with -i or --input.{}", KERROR, KNRM) << std::endl;
         return false;
     } else {
@@ -177,13 +244,13 @@ bool ParseConfig(const argh::parser &p_ArgParser, Config& p_Config) {
     }
 
     // Get the output file path
-    if (!(p_ArgParser({"-o", "--output"}) >> s_OutputFilePath)) {
+    if (!GetStringParam(p_ArgParser, {"-o", "--output"}, s_OutputFilePath)) {
         std::cerr << std::format("{}err: output file path is required with -o or --output.{}", KERROR, KNRM) << std::endl;
         return false;
     }
 
     // Get the library path
-    if (!(p_ArgParser({"-l", "--library-path"}) >> s_LibraryPath)) {
+    if (!GetStringParam(p_ArgParser, {"-l", "--library-path"}, s_LibraryPath)) {
         std::cout << std::format("{}warn: no library path is found, are you sure this is intended behavior?{}", KWARN, KNRM) << std::endl;
     } else {
         // Validate that the library path exists
@@ -194,7 +261,7 @@ bool ParseConfig(const argh::parser &p_ArgParser, Config& p_Config) {
     }
 
     // Get the overrides path
-    if (!(p_ArgParser({"-r", "--overrides-path"}) >> s_OverridesPath)) {
+    if (!GetStringParam(p_ArgParser, {"-r", "--overrides-path"}, s_OverridesPath)) {
         if (g_Verbose)
             std::cout << std::format("{}info: no overrides file provided.{}", KINFO, KNRM) << std::endl;
     } else {
@@ -227,7 +294,7 @@ bool ParseConfig(const argh::parser &p_ArgParser, Config& p_Config) {
     }
 
     // Get the optional project name
-    if (!(p_ArgParser({"-p", "--project-name"}) >> s_ProjectName)) {
+    if (!GetStringParam(p_ArgParser, {"-p", "--project-name"}, s_ProjectName)) {
 #if defined(CDEBUG)
         s_ProjectName = "OpenOrbisProject";
 #else
@@ -257,6 +324,11 @@ void PrintHelp() {
     std::cout << "\t-l, --library-path <path to SDK library file stubs>" << std::endl;
     std::cout << "\t-r, --overrides-path <overrides json file>" << std::endl;
     std::cout << "\t-t, --type <eboot/prx>" << std::endl;
+    std::cout << std::endl;
+
+    std::cout << "\t--check-layout -i <file> [-t <eboot/prx>]" << std::endl;
+    std::cout << "\t\tOnly check a file's segment layout and exit (1 if anything is reported)." << std::endl;
+    std::cout << "\t\tA finished OELF gets the output checks; any other ELF the input checks for -t." << std::endl;
     std::cout << std::endl;
 
     std::cout << "\t-v, --verbose" << std::endl;
@@ -391,6 +463,10 @@ int main(int p_ArgCount, char* p_Args[])
     });
 
     cmdl.parse(p_ArgCount, p_Args);
+
+    if (cmdl[{"--check-layout"}])
+        return RunCheckLayout(cmdl);
+
     Config s_Config;
 
     // Parse the configuration file from the command line
@@ -405,6 +481,10 @@ int main(int p_ArgCount, char* p_Args[])
     // Open our input elf for reading
     ElfInfo s_InputElfInfo(s_Config.InputFilePath);
     auto& s_InputElf = s_InputElfInfo.GetElfFile();
+
+    // The output self-check compares against the PT_LOADs as linked
+    const auto s_InputLoads = Layout::SnapshotLoads(s_InputElf);
+    const bool s_InputHasParam = s_InputElf.get_section(s_Config.Type == Config::ExecutableType::Prx ? ".sce_module_param" : ".sce_process_param") != nullptr;
 
     // LIEF moves .dynamic into a new PT_LOAD if the final entries outgrow this
     const auto* s_InputDynamic = s_InputElf.get(LIEF::ELF::Segment::TYPE::DYNAMIC);
@@ -455,18 +535,11 @@ int main(int p_ArgCount, char* p_Args[])
     std::vector<ExportedSymbol> s_ExportedSymbols;
     if (s_Config.Type == Config::ExecutableType::Prx) {
         for (const LIEF::ELF::Symbol& s_DynSymbol : s_InputElf.dynamic_symbols()) {
-            if (s_DynSymbol.is_imported())
-                continue;
-
-            if (s_DynSymbol.binding() != LIEF::ELF::Symbol::BINDING::GLOBAL)
-                continue;
-
-            const auto s_Type = s_DynSymbol.type();
-            if (s_Type != LIEF::ELF::Symbol::TYPE::FUNC && s_Type != LIEF::ELF::Symbol::TYPE::OBJECT)
+            if (!IsExportedSymbol(s_DynSymbol))
                 continue;
 
             s_ExportedSymbols.push_back({
-                s_DynSymbol.name(), s_Type == LIEF::ELF::Symbol::TYPE::FUNC,
+                s_DynSymbol.name(), s_DynSymbol.type() == LIEF::ELF::Symbol::TYPE::FUNC,
                 static_cast<uint16_t>(s_DynSymbol.shndx()), s_DynSymbol.value(), s_DynSymbol.size()
             });
         }
@@ -478,7 +551,9 @@ int main(int p_ArgCount, char* p_Args[])
         }
     }
 
-    PrintLayoutIssues(Layout::CheckInputLayout(s_InputElf, s_Config.Type, s_ExportedSymbols.size()));
+    const auto s_InputIssues = Layout::CheckInputLayout(s_InputElf, s_Config.Type, s_ExportedSymbols.size());
+    PrintLayoutIssues(s_InputIssues);
+    bool s_InputLayoutOk = !HasLayoutIssue(s_InputIssues);
 
     // Grow the program header table into the file gap after a PT_LOAD (the R E segment, with
     // ps4_*.ld) instead of LIEF's default PIE_SHIFT, which moves everything after the table by
@@ -1761,7 +1836,9 @@ int main(int p_ArgCount, char* p_Args[])
         s_AttachedSpecialSegment->content(s_SceSpecialData);
     }
 
-    PrintLayoutIssues(Layout::CheckDynamicRoom(s_InputElf, s_Config.Type, s_OriginalDynamicSize));
+    const auto s_DynamicIssues = Layout::CheckDynamicRoom(s_InputElf, s_Config.Type, s_OriginalDynamicSize);
+    PrintLayoutIssues(s_DynamicIssues);
+    s_InputLayoutOk = s_InputLayoutOk && !HasLayoutIssue(s_DynamicIssues);
 
     // Save the output elf file
     s_InputElfInfo.GetElfFile().write(s_Config.OutputFilePath);
@@ -1793,6 +1870,18 @@ int main(int p_ArgCount, char* p_Args[])
 
     if (!FinalizeDynamicSection(s_Config.OutputFilePath, s_NeededOffsets))
         return -9;
+
+    // Self-check the finished file. Only meaningful when the input was linked into the PS4 layout;
+    // otherwise the input warnings above already explain what is wrong.
+    if (s_InputLayoutOk) {
+        if (auto s_OutputElf = LIEF::ELF::Parser::parse(s_Config.OutputFilePath)) {
+            PrintLayoutIssues(Layout::CheckOutputLayout(*s_OutputElf, s_Config.Type, &s_InputLoads, s_InputHasParam), "internal: ");
+        } else {
+            std::cerr << std::format("{}warn: internal: could not re-parse {} for the layout self-check.{}", KWARN, s_Config.OutputFilePath, KNRM) << std::endl;
+        }
+    } else if (g_Verbose) {
+        std::cout << std::format("{}info: skipping the output layout self-check (input layout issues reported above).{}", KINFO, KNRM) << std::endl;
+    }
 
     return 0;
 }
