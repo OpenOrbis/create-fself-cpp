@@ -87,6 +87,12 @@ ModuleParam g_ModuleParam = { .Size = sizeof(ModuleParam), .Magic = 0x4942524F /
 
 The variable must be writable (not `const`) so it lands in `RW`.
 
+### Link a crt with `_init` and `_fini`
+
+Every PS4 ELF has `DT_INIT`/`DT_FINI`. lld emits them when the link defines `_init` and `_fini`
+(normally in the crt's `.init`/`.fini` sections, which the linker scripts place in the `R E`
+segment). `create_fself_cpp` warns if they're missing.
+
 ### Example
 
 `stub_sample/` builds both an EBOOT and a PRX this way (configure with `-DBUILD_SAMPLE=ON`). It

@@ -105,6 +105,28 @@ struct Elf64Rela {
 #pragma pack(pop)
 static_assert(sizeof(Elf64Rela) == 0x18, "Elf64Rela must be exactly 0x18 bytes (DT_SCE_RELAENT)");
 
+// On-disk Elf64_Phdr / Elf64_Dyn, for patching the written output (FinalizeDynamicSection).
+#pragma pack(push, 1)
+struct Elf64Phdr {
+    uint32_t p_type;
+    uint32_t p_flags;
+    uint64_t p_offset;
+    uint64_t p_vaddr;
+    uint64_t p_paddr;
+    uint64_t p_filesz;
+    uint64_t p_memsz;
+    uint64_t p_align;
+};
+struct Elf64Dyn {
+    int64_t d_tag;
+    uint64_t d_val;
+};
+#pragma pack(pop)
+static_assert(sizeof(Elf64Phdr) == 0x38, "Elf64Phdr must be exactly 0x38 bytes");
+static_assert(sizeof(Elf64Dyn) == 0x10, "Elf64Dyn must be exactly 0x10 bytes");
+
+bool FinalizeDynamicSection(const std::string& p_Path, const std::map<std::string, uint64_t>& p_NeededOffsets);
+
 bool LoadOverrides(const std::filesystem::path& p_Path, std::map<std::string, ImportOverride>& p_Overrides);
 
 std::map<std::string, std::string> g_FunctionModuleMap;
@@ -457,6 +479,16 @@ int main(int p_ArgCount, char* p_Args[])
     }
 
     PrintLayoutIssues(Layout::CheckInputLayout(s_InputElf, s_Config.Type, s_ExportedSymbols.size()));
+
+    // Grow the program header table into the file gap after a PT_LOAD (the R E segment, with
+    // ps4_*.ld) instead of LIEF's default PIE_SHIFT, which moves everything after the table by
+    // 0x1000 and breaks 16 KiB alignment. Must run before anything adds a segment. On failure
+    // LIEF falls back to PIE_SHIFT; CheckInputLayout has already warned about that.
+    const bool s_PhdrRoomPredicted = Layout::HasRoomForPhdrTable(s_InputElf);
+    const bool s_PhdrRelocated = s_InputElf.relocate_phdr_table(LIEF::ELF::Binary::PHDR_RELOC::SEGMENT_GAP) != 0;
+    if (s_PhdrRelocated != s_PhdrRoomPredicted)
+        std::cerr << std::format("{}warn: internal: program header table relocation {} but the layout check predicted it would {}.{}",
+            KWARN, s_PhdrRelocated ? "succeeded" : "failed", s_PhdrRoomPredicted ? "succeed" : "fail", KNRM) << std::endl;
 
     // SLOP: Load overrides (if any) before resolving imports, so ambiguous symbols can be
     // user-resolved instead of falling back to the deterministic-but-arbitrary first-found pick.
@@ -868,11 +900,8 @@ int main(int p_ArgCount, char* p_Args[])
     // std::bad_alloc trying to allocate ~93TB. DynamicEntryLibrary's value is always
     // builder-computed from its name() (Value is fixed at construction to 0, not settable), so
     // there is no way to make its d_val land in DT_SCE_STRTAB via this path.
-    // **Known deviation from ground truth, not yet resolved**: using DynamicEntryLibrary means
-    // these DT_NEEDED entries now point into a real, separate .dynstr/DT_STRTAB that LIEF manages
-    // itself, not DT_SCE_STRTAB like the reference OELF does - correct entry count/order/strings,
-    // but not the exact byte-for-byte offset relationship. Revisit if this needs to be
-    // byte-exact; for now this is what avoids the crash while staying structurally correct.
+    // LIEF therefore writes these into its own .dynstr; FinalizeDynamicSection() repoints them
+    // into DT_SCE_STRTAB (and restores module order) in the written file.
     std::vector<LIEF::ELF::DynamicEntryLibrary> s_NeededEntries;
     for (const auto& s_ModuleName : s_ModuleOrder) {
         s_NeededEntries.emplace_back(s_ModuleName + ".prx");
@@ -1526,9 +1555,7 @@ int main(int p_ArgCount, char* p_Args[])
     // pragmatic fix is to leave these standard tags in place - they still point at real, valid,
     // unmodified structures (nothing wrong with them, just redundant with the new DT_SCE_*
     // equivalents pointing at our own copy of the same semantic data).
-    // **Known deviation from ground truth**: the real reference OELF has only DT_SCE_* tags for
-    // symtab/hash/plt/rela, this output currently has both. Structurally valid, not byte-exact -
-    // same category of compromise as the DT_NEEDED/.dynstr deviation above.
+    // They are stripped after write() instead, by FinalizeDynamicSection().
     for (const auto s_Tag : {
         LIEF::ELF::DynamicEntry::TAG::NEEDED,
         LIEF::ELF::DynamicEntry::TAG::RUNPATH,
@@ -1593,10 +1620,23 @@ int main(int p_ArgCount, char* p_Args[])
             s_InputElf.add(LIEF::ELF::DynamicEntry(LIEF::ELF::DynamicEntry::TAG::TEXTREL, 0));
     }
 
-    // SLOP: relabel GNU_RELRO as PT_SCE_RELRO (same address/size/content) - applies to both EBOOT
-    // and PRX. Type-only change, no layout shift.
-    if (auto* s_Relro = s_InputElf.get(LIEF::ELF::Segment::TYPE::GNU_RELRO))
-        s_Relro->type(static_cast<LIEF::ELF::Segment::TYPE>(PT_SCE_RELRO));
+    // DT_DEBUG = 0 is in every real PS4 ELF (eboots, game PRXs and system modules alike), but lld
+    // only emits it for -pie, not -shared.
+    if (!s_InputElf.has(LIEF::ELF::DynamicEntry::TAG::DEBUG_TAG))
+        s_InputElf.add(LIEF::ELF::DynamicEntry(LIEF::ELF::DynamicEntry::TAG::DEBUG_TAG, 0));
+
+    // RELRO, for EBOOT and PRX alike: the PT_LOAD that GNU_RELRO covers (its own segment with
+    // ps4_*.ld) becomes PT_SCE_RELRO itself, read-only, and GNU_RELRO is dropped. Without such a
+    // PT_LOAD, fall back to relabelling GNU_RELRO; CheckInputLayout has already warned about it.
+    if (auto* s_Relro = s_InputElf.get(LIEF::ELF::Segment::TYPE::GNU_RELRO)) {
+        if (auto* s_RelroLoad = Layout::FindRelroLoad(s_InputElf)) {
+            s_RelroLoad->type(static_cast<LIEF::ELF::Segment::TYPE>(PT_SCE_RELRO));
+            s_RelroLoad->flags(LIEF::ELF::Segment::FLAGS::R);
+            s_InputElf.remove(LIEF::ELF::Segment::TYPE::GNU_RELRO);
+        } else {
+            s_Relro->type(static_cast<LIEF::ELF::Segment::TYPE>(PT_SCE_RELRO));
+        }
+    }
 
     // Attach PT_SCE_DYNLIBDATA with Sections 4-7's finished buffer as its content - every
     // DT_SCE_* offset above is relative to this segment's own start (zero-based), computed as
@@ -1625,41 +1665,47 @@ int main(int p_ArgCount, char* p_Args[])
     s_SceVersionSegment.alignment(0x10);
     s_InputElf.add(s_SceVersionSegment);
 
-    // We only want to add a sce_process_param, or sce_module param if it does not already exist
+    // Param segment. ps4_*.ld already emits the header over the section at the start of RW, so
+    // there is nothing to add. Otherwise the content (the input's section, or a synthesized
+    // default) goes into a new segment, which lands outside every PT_LOAD.
     const bool s_IsPrx = s_Config.Type == Config::ExecutableType::Prx;
     const auto s_ParamSectionName = s_IsPrx ? ".sce_module_param" : ".sce_process_param";
     const auto s_ParamSegmentType = static_cast<LIEF::ELF::Segment::TYPE>(s_IsPrx ? PT_SCE_MODULE_PARAM : PT_SCE_PROC_PARAM);
 
-    std::vector<uint8_t> s_ParamData;
-    if (auto* s_ExistingParam = s_InputElf.get_section(s_ParamSectionName)) {
-        const auto s_Content = s_ExistingParam->content();
-        s_ParamData.assign(s_Content.begin(), s_Content.end());
-
+    if (s_InputElf.has(s_ParamSegmentType)) {
         if (g_Verbose)
-            std::cout << std::format("{}info: reusing existing {} ({} bytes).{}", KINFO, s_ParamSectionName, s_ParamData.size(), KNRM) << std::endl;
-    } else if (s_IsPrx) {
-        const SceModuleParam s_Default
-        { 
-            .Size = sizeof(SceModuleParam), 
-            .Magic = 0x4942524F, // "ORBI"
-            .SdkVersion = 0x0000000005508001 
-        };
-        Utils::WriteToBuffer(s_ParamData, &s_Default, sizeof(s_Default));
+            std::cout << std::format("{}info: input already has a {} header, not adding one.{}", KINFO, s_IsPrx ? "PT_SCE_MODULE_PARAM" : "PT_SCE_PROC_PARAM", KNRM) << std::endl;
     } else {
-        SceProcessParam s_Default = { 0 };
-        s_Default.Size = sizeof(SceProcessParam);
-        s_Default.Magic = 0x4942524F; // "ORBI"
-        s_Default.SdkVersion = 0x0000000005508001;
-        Utils::WriteToBuffer(s_ParamData, &s_Default, sizeof(s_Default));
-    }
+        std::vector<uint8_t> s_ParamData;
+        if (auto* s_ExistingParam = s_InputElf.get_section(s_ParamSectionName)) {
+            const auto s_Content = s_ExistingParam->content();
+            s_ParamData.assign(s_Content.begin(), s_Content.end());
 
-    LIEF::ELF::Segment s_SceParamSegment;
-    s_SceParamSegment.type(s_ParamSegmentType);
-    s_SceParamSegment.add(LIEF::ELF::Segment::FLAGS::R);
-    s_SceParamSegment.alignment(0x8);
-    s_SceParamSegment.content(s_ParamData);
-    s_InputElf.add(s_SceParamSegment);
-    
+            std::cerr << std::format("{}warn: input has {} but no {} header; its content is copied into a segment outside any loaded segment. Link with ld.lld -T {} (see README.md).{}",
+                KWARN, s_ParamSectionName, s_IsPrx ? "PT_SCE_MODULE_PARAM" : "PT_SCE_PROC_PARAM", s_IsPrx ? "ps4_prx.ld" : "ps4_eboot.ld", KNRM) << std::endl;
+        } else if (s_IsPrx) {
+            const SceModuleParam s_Default
+            { 
+                .Size = sizeof(SceModuleParam),
+                .Magic = 0x4942524F, // "ORBI"
+                .SdkVersion = 0x0000000005508001 
+            };
+            Utils::WriteToBuffer(s_ParamData, &s_Default, sizeof(s_Default));
+        } else {
+            SceProcessParam s_Default = { 0 };
+            s_Default.Size = sizeof(SceProcessParam);
+            s_Default.Magic = 0x4942524F; // "ORBI"
+            s_Default.SdkVersion = 0x0000000005508001;
+            Utils::WriteToBuffer(s_ParamData, &s_Default, sizeof(s_Default));
+        }
+
+        LIEF::ELF::Segment s_SceParamSegment;
+        s_SceParamSegment.type(s_ParamSegmentType);
+        s_SceParamSegment.add(LIEF::ELF::Segment::FLAGS::R);
+        s_SceParamSegment.alignment(0x8);
+        s_SceParamSegment.content(s_ParamData);
+        s_InputElf.add(s_SceParamSegment);
+    }
 
     // SLOP: real bug, found and fixed while verifying this section - everything above this point
     // (growing .dynamic to fit ~20 new entries, then adding 3 new PT_LOAD-adjacent segments,
@@ -1681,7 +1727,11 @@ int main(int p_ArgCount, char* p_Args[])
     if (const auto s_FinalGotPltBase = s_InputElf.get_section(".got.plt")->virtual_address(); s_FinalGotPltBase != s_GotPltBase) {
         const int64_t s_VaShift = static_cast<int64_t>(s_FinalGotPltBase) - static_cast<int64_t>(s_GotPltBase);
 
-        if (g_Verbose)
+        // Expected only after PIE_SHIFT; with SEGMENT_GAP nothing should move.
+        if (s_PhdrRelocated)
+            std::cerr << std::format("{}warn: internal: .got.plt moved from 0x{:x} to 0x{:x} although the program header table was relocated without shifting - patching DT_SCE_PLTGOT/JMPREL/RELA by 0x{:x}.{}",
+                KWARN, s_GotPltBase, s_FinalGotPltBase, s_VaShift, KNRM) << std::endl;
+        else if (g_Verbose)
             std::cout << std::format("{}info: .got.plt moved from 0x{:x} to 0x{:x} while attaching segments/dynamic entries - patching {} DT_SCE_PLTGOT/JMPREL/RELA by 0x{:x}.{}",
                 KINFO, s_GotPltBase, s_FinalGotPltBase, KWARN, s_VaShift, KNRM) << std::endl;
 
@@ -1734,7 +1784,138 @@ int main(int p_ArgCount, char* p_Args[])
         s_OutputFile.write(reinterpret_cast<const char*>(&s_ElfType), sizeof(s_ElfType));
     }
 
+    // Real OELFs have no standard symtab/strtab/hash/PLT/RELA tags (their DT_SCE_* versions
+    // replace them), and DT_NEEDED points into DT_SCE_STRTAB. LIEF can do neither (see Section 8
+    // and the DT_NEEDED notes), so both are patched in the written file.
+    std::map<std::string, uint64_t> s_NeededOffsets; // "<module>.prx", offset relative to DT_SCE_STRTAB
+    for (const auto& [s_ModuleName, s_Offset] : s_ModuleListOffsets)
+        s_NeededOffsets.insert_or_assign(s_ModuleName + ".prx", s_Offset - s_ModuleListStartOffset);
+
+    if (!FinalizeDynamicSection(s_Config.OutputFilePath, s_NeededOffsets))
+        return -9;
+
     return 0;
+}
+
+// Strips the standard dynamic tags that the DT_SCE_* entries replace, and repoints DT_NEEDED from
+// .dynstr to the "<module>.prx" strings in DT_SCE_STRTAB. .dynamic keeps its size; freed entries
+// become DT_NULL.
+bool FinalizeDynamicSection(const std::string& p_Path, const std::map<std::string, uint64_t>& p_NeededOffsets) {
+    std::vector<uint8_t> s_File;
+    {
+        std::ifstream s_Input(p_Path, std::ios::binary);
+        s_File.assign(std::istreambuf_iterator<char>(s_Input), std::istreambuf_iterator<char>());
+    }
+
+    const auto s_Fail = [&](const std::string& p_Reason) {
+        std::cerr << std::format("{}err: could not finalize .dynamic in {}: {}.{}", KERROR, p_Path, p_Reason, KNRM) << std::endl;
+        return false;
+    };
+
+    if (s_File.size() < 0x40)
+        return s_Fail("file too small");
+
+    uint64_t s_PhOff = 0;
+    uint16_t s_PhNum = 0;
+    std::memcpy(&s_PhOff, s_File.data() + 0x20, sizeof(s_PhOff));
+    std::memcpy(&s_PhNum, s_File.data() + 0x38, sizeof(s_PhNum));
+    if (s_PhOff + s_PhNum * sizeof(Elf64Phdr) > s_File.size())
+        return s_Fail("program headers out of range");
+
+    std::vector<Elf64Phdr> s_Phdrs(s_PhNum);
+    std::memcpy(s_Phdrs.data(), s_File.data() + s_PhOff, s_PhNum * sizeof(Elf64Phdr));
+
+    const auto s_DynamicIt = std::ranges::find(s_Phdrs, 2u /* PT_DYNAMIC */, &Elf64Phdr::p_type);
+    if (s_DynamicIt == s_Phdrs.end())
+        return s_Fail("no PT_DYNAMIC");
+    if (s_DynamicIt->p_offset + s_DynamicIt->p_filesz > s_File.size())
+        return s_Fail("PT_DYNAMIC out of range");
+
+    std::vector<Elf64Dyn> s_Entries;
+    for (uint64_t s_Offset = s_DynamicIt->p_offset; s_Offset + sizeof(Elf64Dyn) <= s_DynamicIt->p_offset + s_DynamicIt->p_filesz; s_Offset += sizeof(Elf64Dyn)) {
+        Elf64Dyn s_Entry{};
+        std::memcpy(&s_Entry, s_File.data() + s_Offset, sizeof(s_Entry));
+        if (s_Entry.d_tag == 0 /* DT_NULL */)
+            break;
+        s_Entries.push_back(s_Entry);
+    }
+
+    // The current DT_NEEDED names live in .dynstr, found through DT_STRTAB's address
+    const auto s_StrTabIt = std::ranges::find(s_Entries, int64_t{ 5 } /* DT_STRTAB */, &Elf64Dyn::d_tag);
+    uint64_t s_StrTabOffset = 0;
+    if (s_StrTabIt != s_Entries.end()) {
+        for (const auto& s_Phdr : s_Phdrs) {
+            if (s_Phdr.p_type == 1 /* PT_LOAD */ && s_StrTabIt->d_val >= s_Phdr.p_vaddr && s_StrTabIt->d_val < s_Phdr.p_vaddr + s_Phdr.p_filesz)
+                s_StrTabOffset = s_Phdr.p_offset + (s_StrTabIt->d_val - s_Phdr.p_vaddr);
+        }
+    }
+
+    static constexpr int64_t c_StrippedTags[] = {
+        2,  // DT_PLTRELSZ
+        3,  // DT_PLTGOT
+        4,  // DT_HASH
+        5,  // DT_STRTAB
+        6,  // DT_SYMTAB
+        7,  // DT_RELA
+        8,  // DT_RELASZ
+        9,  // DT_RELAENT
+        10, // DT_STRSZ
+        11, // DT_SYMENT
+        14, // DT_SONAME (would point into the removed .dynstr)
+        20, // DT_PLTREL
+        23, // DT_JMPREL
+        0x6ffffef5, // DT_GNU_HASH
+        0x6ffffff0, // DT_VERSYM
+        0x6ffffff9, // DT_RELACOUNT
+        0x6ffffffc, // DT_VERDEF
+        0x6ffffffd, // DT_VERDEFNUM
+        0x6ffffffe, // DT_VERNEED
+        0x6fffffff, // DT_VERNEEDNUM
+    };
+
+    std::vector<Elf64Dyn> s_Kept;
+    for (auto s_Entry : s_Entries) {
+        if (std::ranges::contains(c_StrippedTags, s_Entry.d_tag))
+            continue;
+
+        if (s_Entry.d_tag == 1 /* DT_NEEDED */) {
+            if (s_StrTabOffset == 0 || s_StrTabOffset + s_Entry.d_val >= s_File.size())
+                return s_Fail("DT_NEEDED name is not readable");
+
+            const std::string s_Name(reinterpret_cast<const char*>(s_File.data() + s_StrTabOffset + s_Entry.d_val));
+            const auto s_NeededIt = p_NeededOffsets.find(s_Name);
+            if (s_NeededIt == p_NeededOffsets.end())
+                return s_Fail(std::format("DT_NEEDED {} has no DT_SCE_STRTAB string", s_Name));
+
+            s_Entry.d_val = s_NeededIt->second;
+        }
+
+        s_Kept.push_back(s_Entry);
+    }
+
+    // LIEF inserts each added DT_NEEDED before the previous ones. The "<module>.prx" strings are
+    // laid out in module order (libkernel first), so ascending offsets restore that order.
+    std::vector<uint64_t> s_NeededValues;
+    for (const auto& s_Entry : s_Kept) {
+        if (s_Entry.d_tag == 1 /* DT_NEEDED */)
+            s_NeededValues.push_back(s_Entry.d_val);
+    }
+    std::ranges::sort(s_NeededValues);
+    for (auto s_NeededValue = s_NeededValues.begin(); auto& s_Entry : s_Kept) {
+        if (s_Entry.d_tag == 1 /* DT_NEEDED */)
+            s_Entry.d_val = *s_NeededValue++;
+    }
+
+    std::memset(s_File.data() + s_DynamicIt->p_offset, 0, s_DynamicIt->p_filesz);
+    std::memcpy(s_File.data() + s_DynamicIt->p_offset, s_Kept.data(), s_Kept.size() * sizeof(Elf64Dyn));
+
+    if (g_Verbose)
+        std::cout << std::format("{}info: .dynamic: removed {} standard entries, repointed DT_NEEDED into DT_SCE_STRTAB.{}",
+            KINFO, s_Entries.size() - s_Kept.size(), KNRM) << std::endl;
+
+    std::ofstream s_Output(p_Path, std::ios::binary | std::ios::trunc);
+    s_Output.write(reinterpret_cast<const char*>(s_File.data()), static_cast<std::streamsize>(s_File.size()));
+    return static_cast<bool>(s_Output);
 }
 
 std::vector<std::shared_ptr<ElfInfo>> LoadLibraries(const std::filesystem::path& p_Path)

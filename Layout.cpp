@@ -21,20 +21,6 @@ namespace {
         return !p_Segment.has(Segment::FLAGS::X) && !p_Segment.has(Segment::FLAGS::W);
     }
 
-    // The PT_LOAD that GNU_RELRO covers, i.e. what becomes PT_SCE_RELRO
-    const Segment* FindRelroLoad(const LIEF::ELF::Binary& p_Elf) {
-        const auto* s_Relro = p_Elf.get(Segment::TYPE::GNU_RELRO);
-        if (s_Relro == nullptr)
-            return nullptr;
-
-        for (const auto& s_Segment : p_Elf.segments()) {
-            if (s_Segment.is_load() && s_Segment.virtual_address() == s_Relro->virtual_address())
-                return &s_Segment;
-        }
-
-        return nullptr;
-    }
-
     // Either RELRO marker: GNU_RELRO from the linker, or an already-converted PT_SCE_RELRO
     const Segment* FindRelro(const LIEF::ELF::Binary& p_Elf) {
         if (const auto* s_Relro = p_Elf.get(Segment::TYPE::GNU_RELRO))
@@ -43,31 +29,62 @@ namespace {
         return p_Elf.get(static_cast<Segment::TYPE>(PT_SCE_RELRO));
     }
 
-    // Same acceptance rules as LIEF's SEGMENT_GAP program header relocation
-    // (Binary::relocate_phdr_table_v1), plus room for the segments we add afterwards.
-    bool HasRoomForPhdrTable(const LIEF::ELF::Binary& p_Elf, uint64_t& p_Available, uint64_t& p_Required) {
-        std::vector<const Segment*> s_Loads;
-        for (const auto& s_Segment : p_Elf.segments()) {
-            if (s_Segment.is_load())
-                s_Loads.push_back(&s_Segment);
-        }
+}
 
-        p_Available = 0;
-        for (size_t i = 0; i + 1 < s_Loads.size(); ++i) {
-            const auto* s_Current = s_Loads[i];
-            if (s_Current->virtual_size() != s_Current->physical_size())
-                continue;
+const Segment* Layout::FindRelroLoad(const LIEF::ELF::Binary& p_Elf) {
+    const auto* s_Relro = p_Elf.get(Segment::TYPE::GNU_RELRO);
+    if (s_Relro == nullptr)
+        return nullptr;
 
-            const auto s_End = s_Current->file_offset() + s_Current->physical_size();
-            const auto s_NextOffset = s_Loads[i + 1]->file_offset();
-            if (s_NextOffset > s_End)
-                p_Available = std::max(p_Available, s_NextOffset - s_End);
-        }
+    for (const auto& s_Segment : p_Elf.segments()) {
+        if (!s_Segment.is_load() || s_Segment.virtual_address() != s_Relro->virtual_address())
+            continue;
 
-        const uint64_t s_Count = p_Elf.header().numberof_segments();
-        p_Required = c_PhdrSize * (s_Count + std::max({ s_Count, Layout::AddedSegmentCount, uint64_t{2} }));
-        return p_Available >= p_Required;
+        // RELRO's end rounded up to the segment's page must cover the whole PT_LOAD
+        const auto s_Alignment = std::max<uint64_t>(s_Segment.alignment(), 1);
+        const auto s_RelroEnd = s_Relro->virtual_address() + s_Relro->virtual_size();
+        const auto s_RelroEndAligned = (s_RelroEnd + s_Alignment - 1) / s_Alignment * s_Alignment;
+        if (s_Segment.virtual_address() + s_Segment.virtual_size() <= s_RelroEndAligned)
+            return &s_Segment;
     }
+
+    return nullptr;
+}
+
+Segment* Layout::FindRelroLoad(LIEF::ELF::Binary& p_Elf) {
+    return const_cast<Segment*>(FindRelroLoad(static_cast<const LIEF::ELF::Binary&>(p_Elf)));
+}
+
+// Same acceptance rules as LIEF's SEGMENT_GAP program header relocation
+// (Binary::relocate_phdr_table_v1), plus room for the segments we add afterwards.
+bool Layout::HasRoomForPhdrTable(const LIEF::ELF::Binary& p_Elf, uint64_t* p_Available, uint64_t* p_Required) {
+    std::vector<const Segment*> s_Loads;
+    for (const auto& s_Segment : p_Elf.segments()) {
+        if (s_Segment.is_load())
+            s_Loads.push_back(&s_Segment);
+    }
+
+    uint64_t s_Available = 0;
+    for (size_t i = 0; i + 1 < s_Loads.size(); ++i) {
+        const auto* s_Current = s_Loads[i];
+        if (s_Current->virtual_size() != s_Current->physical_size())
+            continue;
+
+        const auto s_End = s_Current->file_offset() + s_Current->physical_size();
+        const auto s_NextOffset = s_Loads[i + 1]->file_offset();
+        if (s_NextOffset > s_End)
+            s_Available = std::max(s_Available, s_NextOffset - s_End);
+    }
+
+    const uint64_t s_Count = p_Elf.header().numberof_segments();
+    const uint64_t s_Required = c_PhdrSize * (s_Count + std::max({ s_Count, AddedSegmentCount, uint64_t{2} }));
+
+    if (p_Available != nullptr)
+        *p_Available = s_Available;
+    if (p_Required != nullptr)
+        *p_Required = s_Required;
+
+    return s_Available >= s_Required;
 }
 
 std::vector<LayoutIssue> Layout::CheckInputLayout(const LIEF::ELF::Binary& p_Elf, Config::ExecutableType p_Type, size_t p_ExportCount) {
@@ -139,7 +156,7 @@ std::vector<LayoutIssue> Layout::CheckInputLayout(const LIEF::ELF::Binary& p_Elf
     // No room for the grown program header table
     uint64_t s_Available = 0;
     uint64_t s_Required = 0;
-    if (!HasRoomForPhdrTable(p_Elf, s_Available, s_Required)) {
+    if (!HasRoomForPhdrTable(p_Elf, &s_Available, &s_Required)) {
         s_Issues.push_back({
             std::format("only 0x{:x} bytes free after a PT_LOAD for the program header table (0x{:x} needed); the layout will shift by 0x1000 and lose 16 KiB alignment", s_Available, s_Required),
             s_LinkHint
@@ -198,6 +215,17 @@ std::vector<LayoutIssue> Layout::CheckInputLayout(const LIEF::ELF::Binary& p_Elf
         s_Issues.push_back({
             "PRX exports no symbols",
             "With --target=x86_64-scei-ps4 symbols are hidden by default; mark exports __declspec(dllexport)"
+        });
+    }
+
+    // DT_INIT / DT_FINI: every real PS4 ELF has both, pointing at the crt's .init / .fini
+    const bool s_HasInit = p_Elf.has(LIEF::ELF::DynamicEntry::TAG::INIT);
+    const bool s_HasFini = p_Elf.has(LIEF::ELF::DynamicEntry::TAG::FINI);
+    if (!s_HasInit || !s_HasFini) {
+        s_Issues.push_back({
+            std::format("input has no {}; every PS4 ELF has DT_INIT and DT_FINI (from the crt's .init/.fini)",
+                !s_HasInit && !s_HasFini ? "DT_INIT or DT_FINI" : (s_HasInit ? "DT_FINI" : "DT_INIT")),
+            "Link a crt that defines _init and _fini; lld emits DT_INIT/DT_FINI for them"
         });
     }
 
