@@ -191,6 +191,63 @@ std::vector<LayoutIssue> Layout::CheckInputLayout(const LIEF::ELF::Binary& p_Elf
         }
     }
 
+    // Allocated sections must sit inside a PT_LOAD with matching permissions. With ps4_*.ld, a
+    // section the script doesn't list (an orphan) joins the segment of the section before it.
+    {
+        using LIEF::ELF::Section;
+        std::vector<std::string> s_Unloaded;
+        std::vector<std::string> s_WrongPermissions;
+        for (const auto& s_Section : p_Elf.sections()) {
+            if (!s_Section.has(Section::FLAGS::ALLOC) || s_Section.size() == 0)
+                continue;
+
+            // .tbss takes no space in the loaded image
+            if (s_Section.has(Section::FLAGS::TLS) && s_Section.type() == Section::TYPE::NOBITS)
+                continue;
+
+            const auto s_Start = s_Section.virtual_address();
+            const auto s_End = s_Start + s_Section.size();
+            const auto s_LoadIt = std::ranges::find_if(s_Loads, [&](const Segment* p_Load) {
+                return s_Start >= p_Load->virtual_address() && s_End <= p_Load->virtual_address() + p_Load->virtual_size();
+            });
+
+            if (s_LoadIt == s_Loads.end()) {
+                s_Unloaded.push_back(s_Section.name());
+                continue;
+            }
+
+            // Writable sections may sit in RELRO (.got, .dynamic, ...); the loader relocates before protecting it
+            const auto* s_Load = *s_LoadIt;
+            const bool s_BadExec = s_Section.has(Section::FLAGS::EXECINSTR) && !s_Load->has(Segment::FLAGS::X);
+            const bool s_BadWrite = s_Section.has(Section::FLAGS::WRITE) && !s_Load->has(Segment::FLAGS::W) && s_Load != s_RelroLoad;
+            if (s_BadExec || s_BadWrite)
+                s_WrongPermissions.push_back(std::format("{} ({} in {} segment at 0x{:x})", s_Section.name(), s_BadExec ? "executable" : "writable",
+                    s_Load->has(Segment::FLAGS::X) ? "R E" : (s_Load->has(Segment::FLAGS::W) ? "RW" : "read-only"), s_Load->virtual_address()));
+        }
+
+        const auto s_Join = [](const std::vector<std::string>& p_Names) {
+            std::string s_Joined;
+            for (const auto& s_Name : p_Names)
+                s_Joined += (s_Joined.empty() ? "" : ", ") + s_Name;
+            return s_Joined;
+        };
+
+        if (!s_Unloaded.empty()) {
+            s_Issues.push_back({
+                std::format("allocated section(s) outside every PT_LOAD, so they won't be loaded: {}", s_Join(s_Unloaded)),
+                std::format("Add them to the right segment in {}", p_Type == Config::ExecutableType::Prx ? "ps4_prx.ld" : "ps4_eboot.ld")
+            });
+        }
+
+        if (!s_WrongPermissions.empty()) {
+            s_Issues.push_back({
+                std::format("section(s) in a segment with the wrong permissions: {}", s_Join(s_WrongPermissions)),
+                std::format("List them in the matching segment in {} (unlisted sections join the segment of the section before them)",
+                    p_Type == Config::ExecutableType::Prx ? "ps4_prx.ld" : "ps4_eboot.ld")
+            });
+        }
+    }
+
     // Wrong linker script for the requested type
     const bool s_IsPrx = p_Type == Config::ExecutableType::Prx;
     const auto s_OtherParamType = static_cast<Segment::TYPE>(s_IsPrx ? PT_SCE_PROC_PARAM : PT_SCE_MODULE_PARAM);
