@@ -1,5 +1,6 @@
 #include <iostream>
 #include <fstream>
+#include <iterator>
 #include <filesystem>
 #include <format>
 #include <algorithm>
@@ -681,7 +682,7 @@ int main(int p_ArgCount, char* p_Args[])
     if (s_LibKernelModules.empty())
         std::cout << std::format("{}warn: no libkernel was found.{}", KWARN, KNRM) << std::endl;
 
-    const auto s_LibcIt = std::ranges::find(s_EncounteredModules, "libc");
+    const auto s_LibcIt = std::ranges::find(s_EncounteredModules, std::string("libc"));
     if (s_LibcIt == s_EncounteredModules.end())
         std::cout << std::format("{}warn: no libc was found.{}", KWARN, KNRM) << std::endl;
 
@@ -1700,6 +1701,10 @@ int main(int p_ArgCount, char* p_Args[])
     if (!s_InputElf.has(LIEF::ELF::DynamicEntry::TAG::DEBUG_TAG))
         s_InputElf.add(LIEF::ELF::DynamicEntry(LIEF::ELF::DynamicEntry::TAG::DEBUG_TAG, 0));
 
+    // An empty PT_TLS gets p_align 0 from lld; real PS4 ELFs use 1 (equivalent per the ELF spec)
+    if (auto* s_Tls = s_InputElf.get(LIEF::ELF::Segment::TYPE::TLS); s_Tls != nullptr && s_Tls->alignment() == 0)
+        s_Tls->alignment(1);
+
     // RELRO, for EBOOT and PRX alike: the PT_LOAD that GNU_RELRO covers (its own segment with
     // ps4_*.ld) becomes PT_SCE_RELRO itself, read-only, and GNU_RELRO is dropped. Without such a
     // PT_LOAD, fall back to relabelling GNU_RELRO; CheckInputLayout has already warned about it.
@@ -1914,7 +1919,8 @@ bool FinalizeDynamicSection(const std::string& p_Path, const std::map<std::strin
     std::vector<Elf64Phdr> s_Phdrs(s_PhNum);
     std::memcpy(s_Phdrs.data(), s_File.data() + s_PhOff, s_PhNum * sizeof(Elf64Phdr));
 
-    const auto s_DynamicIt = std::ranges::find(s_Phdrs, 2u /* PT_DYNAMIC */, &Elf64Phdr::p_type);
+    // Projections return by value: GCC won't bind references to packed fields
+    const auto s_DynamicIt = std::ranges::find_if(s_Phdrs, [](const Elf64Phdr& p_Phdr) { return p_Phdr.p_type == 2; /* PT_DYNAMIC */ });
     if (s_DynamicIt == s_Phdrs.end())
         return s_Fail("no PT_DYNAMIC");
     if (s_DynamicIt->p_offset + s_DynamicIt->p_filesz > s_File.size())
@@ -1930,7 +1936,7 @@ bool FinalizeDynamicSection(const std::string& p_Path, const std::map<std::strin
     }
 
     // The current DT_NEEDED names live in .dynstr, found through DT_STRTAB's address
-    const auto s_StrTabIt = std::ranges::find(s_Entries, int64_t{ 5 } /* DT_STRTAB */, &Elf64Dyn::d_tag);
+    const auto s_StrTabIt = std::ranges::find_if(s_Entries, [](const Elf64Dyn& p_Entry) { return p_Entry.d_tag == 5; /* DT_STRTAB */ });
     uint64_t s_StrTabOffset = 0;
     if (s_StrTabIt != s_Entries.end()) {
         for (const auto& s_Phdr : s_Phdrs) {
@@ -1993,6 +1999,18 @@ bool FinalizeDynamicSection(const std::string& p_Path, const std::map<std::strin
     for (auto s_NeededValue = s_NeededValues.begin(); auto& s_Entry : s_Kept) {
         if (s_Entry.d_tag == 1 /* DT_NEEDED */)
             s_Entry.d_val = *s_NeededValue++;
+    }
+
+    // Same reversal for DT_SCE_NEEDED_MODULE; every real PS4 ELF lists them by ascending module Id
+    std::vector<uint64_t> s_NeededModules;
+    for (const auto& s_Entry : s_Kept) {
+        if (s_Entry.d_tag == DT_SCE_NEEDED_MODULE)
+            s_NeededModules.push_back(s_Entry.d_val);
+    }
+    std::ranges::sort(s_NeededModules, {}, [](uint64_t p_Value) { return SceModuleInfo{ .Value = p_Value }.Id; });
+    for (auto s_NeededModule = s_NeededModules.begin(); auto& s_Entry : s_Kept) {
+        if (s_Entry.d_tag == DT_SCE_NEEDED_MODULE)
+            s_Entry.d_val = *s_NeededModule++;
     }
 
     std::memset(s_File.data() + s_DynamicIt->p_offset, 0, s_DynamicIt->p_filesz);

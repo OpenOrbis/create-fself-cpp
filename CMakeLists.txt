@@ -59,6 +59,7 @@ FetchContent_MakeAvailable(json)
 add_executable(create_fself_cpp
         Utils.cpp
         ElfInfo.cpp
+        Layout.cpp
         main.cpp
 )
 
